@@ -9,6 +9,7 @@ struct MenuContent: View {
     var body: some View {
         Text("Now: \(model.background.current.title)\(model.background.isOverridden ? " (override)" : "")")
 
+        Button("Preview…") { open("preview", title: "Preview") }
         Button("Backgrounds…") { open("backgrounds", title: "Backgrounds") }
 
         Menu("Override background") {
@@ -49,21 +50,27 @@ struct MenuContent: View {
             }
         }
         Button("Clips…") { open("clips", title: "Clips") }
-        Button("Setup…") { model.showSetup() }
-        Button("Check for Updates…") { model.updater.checkForUpdates() }
-            .disabled(!model.updater.isRunning)
         Toggle("Hold recent video for replay", isOn: $model.holdRecent)
+        Toggle("Show replay indicator", isOn: $model.showReplayHUD)
 
         Divider()
         ForEach(CameraMode.allCases, id: \.self) { mode in
             Button(checked(model.mode == mode, mode.title)) { model.mode = mode }
         }
-        Divider()
+        Toggle("Mirror camera", isOn: $model.mirrorCamera)
+
+        Menu("Cutout quality") {
+            ForEach(SegmentationQuality.allCases, id: \.self) { quality in
+                Button(checked(model.segmentationQuality == quality, quality.title)) {
+                    model.segmentationQuality = quality
+                }
+            }
+        }
 
         Menu("Source camera") {
             Button(checked(model.selectedSourceID == nil, "Automatic")) { model.selectSource(nil) }
             Divider()
-            ForEach(CameraPipeline.availableSources(), id: \.uniqueID) { device in
+            ForEach(model.availableSources, id: \.uniqueID) { device in
                 Button(checked(model.selectedSourceID == device.uniqueID, device.localizedName)) {
                     model.selectSource(device)
                 }
@@ -79,6 +86,10 @@ struct MenuContent: View {
         }
 
         Divider()
+        Button("Setup…") { model.showSetup() }
+        Button("Diagnostics…") { open("diagnostics", title: "Diagnostics") }
+        Button("Check for Updates…") { model.updater.checkForUpdates() }
+            .disabled(!model.updater.isRunning)
         Toggle("Launch at login", isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
         Button("Quit Moobility Cam") { NSApplication.shared.terminate(nil) }
             .keyboardShortcut("q")

@@ -18,6 +18,7 @@ public enum WeeklyWindow: Hashable, Sendable {
 }
 
 public enum TimingRule: Hashable, Sendable {
+    case once(start: CivilDay, end: CivilDay)
     case yearly(start: MonthDay, end: MonthDay)
     /// `days` uses 1 = Sunday … 7 = Saturday.
     case weekly(days: Set<Int>, window: WeeklyWindow)
@@ -30,6 +31,9 @@ public enum TimingRule: Hashable, Sendable {
         switch self {
         case .everyDay:
             return true
+
+        case let .once(start, end):
+            return start <= end && start <= day && day <= end
 
         case let .holiday(id, leadDays):
             return Holidays.isShowing(id, on: day, leadDays: leadDays)
@@ -59,6 +63,12 @@ public enum TimingRule: Hashable, Sendable {
                 return false
             }
         }
+    }
+
+    /// Inclusive number of days covered by a `.once` rule; nil for other rules.
+    public var onceLength: Int? {
+        guard case let .once(start, end) = self, start <= end else { return nil }
+        return Int((end.noonUTC.timeIntervalSince(start.noonUTC) / 86_400).rounded()) + 1
     }
 
     /// Days a yearly rule covers in a 366-day year (Feb has 29), wrapping across New Year. Nil for other rules.

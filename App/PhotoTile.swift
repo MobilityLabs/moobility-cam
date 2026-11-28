@@ -38,7 +38,7 @@ struct SeasonTile: View {
     var body: some View {
         let dates = season.dates(southern: background.library.southern)
         TileChrome(background: background, candidate: .season(season)) {
-            Text(TimingRule.yearly(start: dates.start, end: dates.end).chipText(from: today).replacingOccurrences(of: "Every year", with: "Built-in"))
+            Text(TimingRule.yearly(start: dates.start, end: dates.end).chipText(from: background.currentDay).replacingOccurrences(of: "Every year", with: "Built-in"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -64,7 +64,7 @@ struct PhotoTile: View {
             ChipFlow(spacing: 4) {
                 ForEach(Array(photo.rules.enumerated()), id: \.offset) { index, rule in
                     Button { editing = EditedRule(index: index, rule: rule) } label: {
-                        Text(rule.chipText(from: today))
+                        Text(rule.chipText(from: background.currentDay))
                             .font(.caption)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 2)
@@ -82,7 +82,7 @@ struct PhotoTile: View {
                 }
                 .buttonStyle(.plain)
                 .popover(isPresented: $adding, arrowEdge: .bottom) {
-                    WhenPopover(photoTitle: photo.title, southern: background.library.southern) { rule in
+                    WhenPopover(photoTitle: photo.title, southern: background.library.southern, today: background.currentDay) { rule in
                         setRules(WhenPresets.apply(rule, to: photo.rules))
                         adding = false
                     }
@@ -136,9 +136,6 @@ struct EditedRule: Identifiable {
     let rule: TimingRule
     var id: Int { index }
 }
-
-/// Today as a civil day, for chip text.
-var today: CivilDay { CivilDay(Date(), timeZone: .current) }
 
 /// Wraps chips onto as many lines as they need.
 struct ChipFlow: Layout {

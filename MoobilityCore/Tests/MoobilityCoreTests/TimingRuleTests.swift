@@ -94,4 +94,28 @@ private func md(_ m: Int, _ d: Int) -> MonthDay { MonthDay(month: m, day: d) }
         #expect(day(2026, 12, 31) < day(2027, 1, 1))
         #expect(day(2026, 11, 3) < day(2026, 11, 20))
     }
+
+    @Test func onceRuleMatchesOnlyInRangeAndRoundTripsCodable() throws {
+        let single = TimingRule.once(start: day(2026, 12, 14), end: day(2026, 12, 14))
+        #expect(single.matches(day: day(2026, 12, 14), minute: 600))
+        #expect(!single.matches(day: day(2027, 12, 14), minute: 600))
+        #expect(single.chipText(from: day(2026, 11, 1)) == "Once · Dec 14, 2026")
+
+        let span = TimingRule.once(start: day(2026, 12, 30), end: day(2027, 1, 2))
+        #expect(span.matches(day: day(2026, 12, 31), minute: 0))
+        #expect(span.matches(day: day(2027, 1, 2), minute: 1439))
+        #expect(!span.matches(day: day(2027, 1, 3), minute: 0))
+        #expect(span.onceLength == 4)
+        #expect(span.chipText(from: day(2026, 11, 1)) == "Once · Dec 30, 2026–Jan 2, 2027")
+
+        let encoded = try JSONEncoder().encode(span)
+        let decoded = try JSONDecoder().decode(TimingRule.self, from: encoded)
+        #expect(decoded == span)
+
+        // Reversed range and invalid leap day must fail decoding.
+        let badOrder = Data(#"{"kind":"once","start":"2026-12-15","end":"2026-12-14"}"#.utf8)
+        #expect(throws: (any Error).self) { try JSONDecoder().decode(TimingRule.self, from: badOrder) }
+        let badLeap = Data(#"{"kind":"once","start":"2027-02-29","end":"2027-02-29"}"#.utf8)
+        #expect(throws: (any Error).self) { try JSONDecoder().decode(TimingRule.self, from: badLeap) }
+    }
 }

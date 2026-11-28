@@ -34,14 +34,25 @@ extension TimedFrame: Sendable where Payload: Sendable {}
 
 /// The rolling store of recent frames. It always starts on a keyframe, and a frame's duration is
 /// the gap to the next frame in its run, so a break in capture doesn't count as footage.
+/// Uses a head-indexed buffer so trimming oldest keyframe groups is O(1) amortized instead of shifting thousands of elements.
 public struct RecentVideo<Payload> {
     private let maxDuration: Double
     private let maxBytes: Int
     private var lastCaptureTime: Double?
+    private var storage: [TimedFrame<Payload>?] = []
+    private var head = 0
 
-    public private(set) var frames: [TimedFrame<Payload>] = []
     public private(set) var totalDuration: Double = 0
     public private(set) var totalBytes: Int = 0
+
+    public var isEmpty: Bool { head >= storage.count }
+    public var count: Int { storage.count - head }
+
+    /// Snapshot of all currently held frames in order.
+    public var frames: [TimedFrame<Payload>] {
+        guard head < storage.count else { return [] }
+        return storage[head...].compactMap { $0 }
+    }
 
     public init(maxDuration: Double = ReplayConstants.maxLength, maxBytes: Int = ReplayConstants.maxBytes) {
         self.maxDuration = maxDuration
@@ -49,15 +60,16 @@ public struct RecentVideo<Payload> {
     }
 
     public mutating func append(_ payload: Payload, captureTime: Double, isKeyframe: Bool, startsRun: Bool, byteCount: Int) {
-        if !startsRun, let previous = lastCaptureTime, let last = frames.indices.last {
+        if !startsRun, let previous = lastCaptureTime, head < storage.count, var lastFrame = storage[storage.count - 1] {
             let limits = ReplayConstants.durationLimits
             let gap = min(max(captureTime - previous, limits.lowerBound), limits.upperBound)
-            totalDuration += gap - frames[last].duration
-            frames[last].duration = gap
+            totalDuration += gap - lastFrame.duration
+            lastFrame.duration = gap
+            storage[storage.count - 1] = lastFrame
         }
         let duration = ReplayConstants.provisionalDuration
-        frames.append(TimedFrame(payload: payload, duration: duration, isKeyframe: isKeyframe,
-                                 startsRun: startsRun, byteCount: byteCount))
+        storage.append(TimedFrame(payload: payload, duration: duration, isKeyframe: isKeyframe,
+                                  startsRun: startsRun, byteCount: byteCount))
         totalDuration += duration
         totalBytes += byteCount
         lastCaptureTime = captureTime
@@ -66,43 +78,56 @@ public struct RecentVideo<Payload> {
 
     /// Newest frames covering `seconds`, starting at the keyframe at or before that point; everything held if shorter.
     public func window(last seconds: Double) -> [TimedFrame<Payload>] {
+        guard head < storage.count else { return [] }
         var covered = 0.0
-        var start = frames.endIndex
-        while start > frames.startIndex, covered < seconds {
+        var start = storage.count
+        while start > head, covered < seconds {
             start -= 1
-            covered += frames[start].duration
+            if let frame = storage[start] {
+                covered += frame.duration
+            }
         }
-        while start > frames.startIndex, !frames[start].isKeyframe {
+        while start > head, storage[start]?.isKeyframe != true {
             start -= 1
         }
-        return Array(frames[start...])
+        return storage[start...].compactMap { $0 }
     }
 
     public mutating func removeAll() {
-        frames.removeAll()
+        storage.removeAll(keepingCapacity: false)
+        head = 0
         totalDuration = 0
         totalBytes = 0
         lastCaptureTime = nil
     }
 
     private mutating func trim() {
-        var drop = 0
+        var drop = head
         var duration = totalDuration
         var bytes = totalBytes
         while duration > maxDuration || bytes > maxBytes {
             var next = drop + 1
-            while next < frames.count, !frames[next].isKeyframe { next += 1 }
-            guard next < frames.count else { break }
-            for frame in frames[drop..<next] {
-                duration -= frame.duration
-                bytes -= frame.byteCount
+            while next < storage.count, storage[next]?.isKeyframe != true { next += 1 }
+            guard next < storage.count else { break }
+            for index in drop..<next {
+                if let frame = storage[index] {
+                    duration -= frame.duration
+                    bytes -= frame.byteCount
+                }
             }
             drop = next
         }
-        if drop > 0 {
-            frames.removeFirst(drop)
+        if drop > head {
+            for index in head..<drop {
+                storage[index] = nil  // release payloads immediately
+            }
+            head = drop
             totalDuration = duration
             totalBytes = bytes
+            if head >= 512 && head * 2 >= storage.count {
+                storage.removeFirst(head)
+                head = 0
+            }
         }
     }
 }

@@ -14,6 +14,10 @@ import os
     @Published private(set) var unreadable: Set<String> = []
     /// Bumped when a scan finds a change `library` can't show, such as a file replaced in place, so tiles re-read their keys.
     @Published private(set) var revision = 0
+    /// Published local civil day so the Upcoming strip and holiday chips advance cleanly across midnight.
+    @Published private(set) var currentDay: CivilDay
+    /// Memoized 30-day plan, recomputed only when photos, hemisphere, or `currentDay` changes.
+    @Published private(set) var upcomingPlan: [DaySegment] = []
 
     let store: LibraryStore
     var onChange: ((CIImage) -> Void)?
@@ -25,21 +29,32 @@ import os
     private let loadQueue = DispatchQueue(label: "com.mobilitylabs.MoobilityCam.background-load", qos: .userInitiated)
 
     private var tickTimer: Timer?
-    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private nonisolated(unsafe) var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var folderWatcher: DispatchSourceFileSystemObject?
     private var rescanPending = false
 
     private var thumbnails: [String: CGImage] = [:]
+    private var lastPlanKey: (photos: [Photo], day: CivilDay)?
     private let log = Logger(subsystem: "com.mobilitylabs.MoobilityCam", category: "Background")
 
     init(store: LibraryStore = LibraryStore(folder: LibraryStore.defaultFolder)) {
         self.store = store
         store.load()
         store.scan()
+        let now = Date()
         let library = Library(photos: store.photos, southern: southern)
         self.library = library
-        current = library.ranked(at: Date(), timeZone: .current).first ?? .season(.autumn)
+        let today = CivilDay(now, timeZone: .current)
+        currentDay = today
+        current = library.ranked(at: now, timeZone: .current).first ?? .season(.autumn)
         problem = store.problem
+        updateDayPlan(now: now, today: today)
+    }
+
+    deinit {
+        for (center, token) in observers {
+            center.removeObserver(token)
+        }
     }
 
     /// Begins timers and watchers and loads the first background. Set `onChange` first.
@@ -59,12 +74,18 @@ import os
 
     /// Rescan the folder, rerank, and load the winner if it changed. Call after any store edit.
     func refresh() {
+        let now = Date()
+        let today = CivilDay(now, timeZone: .current)
+        if today != currentDay { currentDay = today }
+
         if store.scan() { revision &+= 1 }
         armFolderWatcher()
         if store.photos != library.photos { library.photos = store.photos }
         if problem != store.problem { problem = store.problem }
+        pruneThumbnailCache()
         forgetStaleFailures()
-        chooseBackground()
+        updateDayPlan(now: now, today: today)
+        chooseBackground(at: now)
         armTick()
     }
 
@@ -102,6 +123,24 @@ import os
 
     // MARK: Choosing and loading
 
+    private func updateDayPlan(now: Date, today: CivilDay) {
+        if let last = lastPlanKey, last.day == today, last.photos == library.photos {
+            return
+        }
+        lastPlanKey = (library.photos, today)
+        upcomingPlan = library.dayPlan(from: now, days: 30, timeZone: .current)
+    }
+
+    private func pruneThumbnailCache() {
+        var validKeys = Set(Season.allCases.map { Candidate.season($0).id })
+        for photo in library.photos {
+            validKeys.insert(thumbnailKey(for: .photo(photo)))
+        }
+        if thumbnails.count > validKeys.count {
+            thumbnails = thumbnails.filter { validKeys.contains($0.key) }
+        }
+    }
+
     private func url(of candidate: Candidate) -> URL? {
         switch candidate {
         case let .photo(photo): store.url(of: photo.file)
@@ -130,8 +169,7 @@ import os
         if unreadable != failures.files { unreadable = failures.files }
     }
 
-    private func chooseBackground() {
-        let now = Date()
+    private func chooseBackground(at now: Date = Date()) {
         let candidates = library.effective(at: now, override: overrideChoice, timeZone: .current)
         guard let choice = candidates.first(where: { !isFailed($0) }) else { return }
         let top = library.ranked(at: now, timeZone: .current).first
@@ -153,10 +191,8 @@ import os
             let attempted = fingerprint(of: choice)
             loadQueue.async { [weak self] in
                 let image = LibraryImageLoader.background(at: url)
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        self?.finishLoad(generation, key: key, choice: choice, attempted: attempted, image: image)
-                    }
+                Task { @MainActor [weak self] in
+                    self?.finishLoad(generation, key: key, choice: choice, attempted: attempted, image: image)
                 }
             }
         }

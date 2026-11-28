@@ -1,29 +1,83 @@
 import AppKit
 @preconcurrency import AVFoundation
-import Security
+@preconcurrency import CoreMedia
 import Combine
 import Foundation
 import MoobilityCore
 import os
+import Security
 import ServiceManagement
 import SwiftUI
 
-/// Wires the watcher, sink, pipeline, background and installer together and owns the menu's status line.
+struct DiagnosticsSnapshot: Sendable {
+    let extensionStatus: String
+    let extensionVersion: String
+    let clientCount: Int
+    let captureState: String
+    let replayState: String
+    let modeTitle: String
+    let qualityTitle: String
+    let mirrored: Bool
+    let stats: PipelineStats
+}
+
+/// Wires the watcher, sink, pipeline, background, clips, recording and installer together and owns app-wide status.
 @MainActor final class AppModel: ObservableObject {
     let installer = ExtensionInstaller()
     let background = BackgroundController()
+    let clipsController = ClipLibraryController()
+    let sourceMonitor = SourceMonitor()
+    let updater = Updater()
+
     private let watcher = ClientWatcher()
     private nonisolated let sink = SinkConnection()
     private lazy var pipeline = CameraPipeline(sink: sink)
     private let log = Logger(subsystem: "com.mobilitylabs.MoobilityCam", category: "App")
-    private let clipStore = ClipStore()
     private let hotKey = HotKey()
-    let updater = Updater()
+    private let replayHUD = ReplayHUDController()
+
+    private(set) lazy var recording: RecordingController = RecordingController(
+        clipStore: clipsController.store,
+        pipeline: pipeline,
+        canRecordCheck: { [weak self] in
+            guard let self else { return false }
+            return self.cameraAuthorized == true && self.currentSource() != nil
+        },
+        recordProblemCheck: { [weak self] in
+            guard let self else { return "Camera unavailable" }
+            if self.cameraAuthorized != true { return "Camera access needed" }
+            if self.currentSource() == nil { return "Camera unavailable" }
+            return nil
+        },
+        currentDevice: { [weak self] in self?.currentSource() },
+        onClipPublished: { [weak self] in self?.clipsController.refresh() },
+        onErrorNotice: { [weak self] message in self?.setClipNotice(message) }
+    )
 
     @Published var mode: CameraMode = CameraMode(rawValue: UserDefaults.standard.string(forKey: "cameraMode") ?? "")
         ?? .overBackground {
-        didSet { modeChanged() }
+        didSet { modeChanged(from: oldValue) }
     }
+    @Published var mirrorCamera: Bool = UserDefaults.standard.bool(forKey: "mirrorCamera") {
+        didSet {
+            UserDefaults.standard.set(mirrorCamera, forKey: "mirrorCamera")
+            pipeline.setMirror(mirrorCamera)
+        }
+    }
+    @Published var segmentationQuality: SegmentationQuality =
+        SegmentationQuality(rawValue: UserDefaults.standard.string(forKey: "segmentationQuality") ?? "") ?? .balanced {
+        didSet {
+            UserDefaults.standard.set(segmentationQuality.rawValue, forKey: "segmentationQuality")
+            pipeline.setSegmentationQuality(segmentationQuality)
+        }
+    }
+    @Published var showReplayHUD: Bool = UserDefaults.standard.object(forKey: "showReplayHUD") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(showReplayHUD, forKey: "showReplayHUD")
+            updateReplayHUD()
+        }
+    }
+
     @Published private(set) var cameraDenied = false
     @Published private(set) var cameraAccess = AppModel.currentCameraAccess()
     @Published private(set) var setupMessage: String?
@@ -37,24 +91,19 @@ import SwiftUI
     @Published private(set) var selectedSourceID: String?
     @Published private(set) var launchAtLogin = SMAppService.mainApp.status == .enabled
 
-    @Published private(set) var replay = ReplayMachine()
+    @Published private(set) var replay = ReplayMachine() {
+        didSet { updateReplayHUD() }
+    }
     @Published private(set) var replayTarget = ReplayTarget(stored: UserDefaults.standard.string(forKey: "replayTarget") ?? "")
         ?? .default
     @Published private(set) var replayMessage: String?
     @Published private(set) var keptCurrentReplay = false
     @Published private(set) var hotKeyCombo = HotKeyCombo(stored: UserDefaults.standard.string(forKey: "replayHotKey") ?? "")
         ?? .default
+    @Published private(set) var backgroundHotKeyCombo = HotKeyCombo(
+        stored: UserDefaults.standard.string(forKey: "backgroundOnlyHotKey") ?? "")
     @Published private(set) var hotKeyProblem: String?
-
-    /// The Record sheet holds the webcam on its own, with no sink.
-    @Published private(set) var recordSheetOpen = false
-    @Published private(set) var recordingCountdown: Int?
-    @Published private(set) var isRecording = false
-    @Published private(set) var recordingElapsed = 0.0
-    @Published private(set) var cameraQuiet = false
     @Published private(set) var clipMessage: String?
-    /// Bumped when the app changes the clips folder, so the window re-reads it.
-    @Published private(set) var clipsRevision = 0
     @Published var holdRecent = UserDefaults.standard.object(forKey: "holdRecentVideo") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(holdRecent, forKey: "holdRecentVideo")
@@ -65,32 +114,19 @@ import SwiftUI
 
     /// True while the virtual camera is sending looped footage. Stays true while switching to another target.
     var isReplaying: Bool { replay.isOutputReplay }
-    var clips: [Clip] { clipStore.list() }
-    var captureSession: AVCaptureSession { pipeline.captureSession }
+    var clips: [Clip] { clipsController.clips }
+    var availableSources: [AVCaptureDevice] { sourceMonitor.sources }
     var heldSeconds: Double { pipeline.replay.heldSeconds }
-    func clipURL(_ clip: Clip) -> URL { clipStore.url(of: clip.file) }
-    /// Whether the Record sheet's Start can work at all.
-    var canRecord: Bool { cameraAuthorized == true && currentSource() != nil && !cameraQuiet }
-    var recordProblem: String? {
-        if cameraAuthorized != true { return "Camera access needed" }
-        if currentSource() == nil || cameraQuiet { return "Camera unavailable" }
-        return nil
-    }
+    func clipURL(_ clip: Clip) -> URL { clipsController.url(of: clip) }
 
     /// A load in flight, and what's on screen for Keep this clip.
     private var loadCancel: CancelFlag?
     private var playingFootage: ReplayEngine.Footage?
 
-    private var sheetTimer: Timer?
-    private var countdownEnds: Date?
-    private var recordingStartedAt = Date()
-    private var sheetOpenedAt = Date()
-    private var recordingPart: (url: URL, base: String)?
+    private var lifecycle = CaptureLifecycle()
+    private var modeBeforeBackgroundOnly: CameraMode = .overBackground
+    private var previewOpen = false
 
-    private var wantsCapture = false
-    private var capturing = false {
-        didSet { updateRecentHolding() }
-    }
     /// nil until the camera permission prompt is answered; capture waits for `true`.
     private var cameraAuthorized: Bool? {
         switch cameraAccess {
@@ -99,11 +135,20 @@ import SwiftUI
         case .notAsked: nil
         }
     }
+
     /// 4 s, not less: Continuity cameras can take a few seconds to deliver a first frame.
     private var watchdog = FrameWatchdog(timeout: 4)
     private var sinkFailures = FailureClock()
     private var retryTimer: Timer?
+    private var noticeTimer: Timer?
     private var bag: Set<AnyCancellable> = []
+    private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
+
+    deinit {
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+        }
+    }
 
     var statusLine: String? {
         if restartNeeded || installer.status == .needsRestart { return Self.restartMessage }
@@ -132,9 +177,16 @@ import SwiftUI
             self?.objectWillChange.send()
             DispatchQueue.main.async { self?.setupProgressed() }
         }.store(in: &bag)
-        background.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &bag)
-        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil,
-                                               queue: .main) { [weak self] _ in
+        background.$current.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+        background.$isOverridden.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+        background.$problem.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+        clipsController.$clips.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+        sourceMonitor.$sources.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+        recording.$isOpen.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshCameraAccess() }
         }
         cameraDenied = cameraAccess == .denied
@@ -151,15 +203,32 @@ import SwiftUI
 
         background.onChange = { [weak self] image in self?.pipeline.setBackground(image) }
         background.start()
+        clipsController.start()
+        sourceMonitor.onDisconnected = { [weak self] id in self?.sourceDisconnected(id) }
+        sourceMonitor.start()
+
         pipeline.setMode(mode)
-        clipStore.removeLeftoverParts()
-        hotKey.onPress = { [weak self] in self?.toggleReplay() }
-        if !hotKey.register(hotKeyCombo) { hotKeyProblem = Self.hotKeyInUse }
+        pipeline.setMirror(mirrorCamera)
+        pipeline.setSegmentationQuality(segmentationQuality)
+
+        replayHUD.onGoLive = { [weak self] in self?.goLive() }
+
+        hotKey.onSlotPress = { [weak self] slot in
+            switch slot {
+            case .replay: self?.toggleReplay()
+            case .backgroundOnly: self?.toggleBackgroundOnly()
+            }
+        }
+        if !hotKey.register(hotKeyCombo, for: .replay) { hotKeyProblem = Self.hotKeyInUse }
+        if let bgCombo = backgroundHotKeyCombo {
+            _ = hotKey.register(bgCombo, for: .backgroundOnly)
+        }
+
         pipeline.replay.onRecordingMustStop = { [weak self] in
-            DispatchQueue.main.async { self?.stopRecording() }
+            Task { @MainActor [weak self] in self?.recording.stopRecording() }
         }
         pipeline.replay.onPlaybackFailed = { [weak self] in
-            DispatchQueue.main.async { self?.playbackFailed() }
+            Task { @MainActor [weak self] in self?.playbackFailed() }
         }
 
         installer.onActivated = { [weak self] in
@@ -168,22 +237,61 @@ import SwiftUI
         }
         installer.activate()
 
-        sink.onFailure = { [weak self] in
-            DispatchQueue.main.async { self?.captureFailed() }
+        sink.setOnFailure { [weak self] in
+            Task { @MainActor [weak self] in self?.captureFailed() }
         }
         watcher.onChange = { [weak self] capture in self?.setWantsCapture(capture) }
         watcher.onLookupStateChange = { [weak self] in self?.checkHealth() }
-
-        NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil,
-                                               queue: .main) { [weak self] note in
-            let id = (note.object as? AVCaptureDevice)?.uniqueID
-            MainActor.assumeIsolated { self?.sourceDisconnected(id) }
-        }
 
         watcher.start()
         updater.start()
         // A first run asks from the setup window, with the reason on screen.
         if setupFinished, cameraAccess == .notAsked { allowCamera() }
+    }
+
+    // MARK: Live preview & diagnostics
+
+    func setPreviewOpen(_ open: Bool, onFrame: (@Sendable (CVPixelBuffer) -> Void)? = nil) {
+        previewOpen = open
+        pipeline.setPreviewHandler(open ? onFrame : nil)
+        pipeline.setPreviewWanted(open, device: open ? currentSource() : nil)
+    }
+
+    func diagnosticsSnapshot() -> DiagnosticsSnapshot {
+        let extStatus: String = switch installer.status {
+        case .unknown: "Unknown"
+        case .needsApproval: "Needs approval in System Settings"
+        case .needsRestart: "Needs Mac restart"
+        case .active: "Active"
+        case .failed(let reason): "Failed (\(reason))"
+        }
+        let captureDesc: String = switch lifecycle.state {
+        case .idle: "Idle"
+        case .connecting(let gen): "Connecting (gen \(gen))"
+        case .active(let cam): "Active (camera: \(cam))"
+        case .waitingToRetry: "Waiting to retry"
+        }
+        let replayDesc: String = switch replay.state {
+        case .idle: "Live"
+        case .loading(_, let target, _): "Loading \(target.title)"
+        case .playing(let target): "Playing \(target.title)"
+        }
+        let extInfo = Bundle(url: Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Library/SystemExtensions/com.mobilitylabs.MoobilityCam.Extension.systemextension"))?
+            .infoDictionary
+        let extVer = [extInfo?["CFBundleShortVersionString"] as? String, extInfo?["CFBundleVersion"] as? String]
+            .compactMap { $0 }.joined(separator: " (") + (extInfo?["CFBundleVersion"] != nil ? ")" : "")
+        return DiagnosticsSnapshot(
+            extensionStatus: extStatus,
+            extensionVersion: extVer.isEmpty ? "Unknown" : extVer,
+            clientCount: watcher.lastClientCount,
+            captureState: captureDesc,
+            replayState: replayDesc,
+            modeTitle: mode.title,
+            qualityTitle: segmentationQuality.title,
+            mirrored: mirrorCamera,
+            stats: pipeline.stats()
+        )
     }
 
     // MARK: Setup
@@ -224,19 +332,19 @@ import SwiftUI
         cameraAccess = current
         cameraDenied = current == .denied
         guard inApplications else { return }
-        if current == .granted { tryStartCapture() } else { stopCapture() }
+        let actions = lifecycle.cameraAuthorizationChanged(authorized: current == .granted, needsCamera: mode.needsCamera)
+        run(actions)
         setupProgressed()
     }
 
     func allowCamera() {
         AVCaptureDevice.requestAccess(for: .video) { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshCameraAccess() }
+            Task { @MainActor [weak self] in self?.refreshCameraAccess() }
         }
     }
 
     private func setupProgressed() {
         if SetupState(setupFacts).isComplete, !setupFinished { setupFinished = true }
-        objectWillChange.send()
     }
 
     func showSetup() {
@@ -273,7 +381,7 @@ import SwiftUI
         case .alreadyInPlace:
             return
         case .openInstalled:
-            handOff(to: destination)
+            handOff(to: destination, isMove: true)
         case .blockedByUnreadable:
             setupMessage = "There's a Moobility Cam in Applications that can't be verified. Move it to the Trash, then try again."
             setupRevealPath = destination
@@ -282,7 +390,7 @@ import SwiftUI
             Task.detached(priority: .userInitiated) { [weak self] in
                 do {
                     try AppMover.install(from: source, to: destination, ops: .live)
-                    await self?.handOff(to: destination)
+                    await self?.handOff(to: destination, isMove: true)
                 } catch let error as AppMover.MoveError {
                     await self?.moveFailed(error)
                 } catch {
@@ -332,9 +440,6 @@ import SwiftUI
         log.error("move to Applications failed: \(String(describing: error), privacy: .public)")
     }
 
-    /// An approved extension whose device doesn't appear has one of two causes. This process's view of the
-    /// device list can be stale after a replacement, and only a fresh process sees past that, so it relaunches
-    /// once. If the device is still missing after that, macOS isn't running the extension, and that takes a restart.
     private func checkDevicePresent(at now: Date) {
         guard let since = watcher.lookupFailingSince else {
             if restartNeeded { restartNeeded = false }
@@ -348,7 +453,7 @@ import SwiftUI
         case .relaunch:
             log.info("device absent; relaunching once")
             UserDefaults.standard.set(true, forKey: Self.relaunchedForDeviceKey)
-            handOff(to: Bundle.main.bundleURL)
+            handOff(to: Bundle.main.bundleURL, isMove: false)
         case .askForRestart:
             if !restartNeeded {
                 log.error("device still absent after relaunching")
@@ -358,16 +463,27 @@ import SwiftUI
     }
 
     /// The new copy must start after this one exits, or it would quit as a duplicate and leave nothing running.
-    private func handOff(to app: URL) {
+    /// Bounded to 30 s so an aborted termination can never leave an orphaned shell loop behind.
+    private func handOff(to app: URL, isMove: Bool) {
         let waiter = Process()
         waiter.executableURL = URL(fileURLWithPath: "/bin/sh")
-        waiter.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; /usr/bin/open \"$2\"", "sh",
-                            String(ProcessInfo.processInfo.processIdentifier), app.path]
+        waiter.arguments = [
+            "-c",
+            "i=0; while kill -0 \"$1\" 2>/dev/null && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; if ! kill -0 \"$1\" 2>/dev/null; then /usr/bin/open \"$2\"; fi",
+            "sh",
+            String(ProcessInfo.processInfo.processIdentifier),
+            app.path,
+        ]
         do {
             try waiter.run()
             NSApp.terminate(nil)
         } catch {
-            moveFailed(.copyFailed)
+            if isMove {
+                moveFailed(.copyFailed)
+            } else {
+                log.error("device recovery relaunch failed: \(error.localizedDescription, privacy: .public)")
+                restartNeeded = true
+            }
         }
     }
 
@@ -375,25 +491,52 @@ import SwiftUI
 
     func selectSource(_ device: AVCaptureDevice?) {
         selectedSourceID = device?.uniqueID
-        sourceLeaving()
+        recording.sourceLeaving()
         endReplay(.sourceChanged)
         pipeline.wipeRecent()
         useCurrentSource()
     }
 
-    // MARK: Replay
+    func toggleBackgroundOnly() {
+        if mode == .backgroundOnly {
+            mode = modeBeforeBackgroundOnly
+        } else {
+            modeBeforeBackgroundOnly = mode
+            mode = .backgroundOnly
+        }
+    }
+
+    // MARK: Replay & Hotkeys
 
     private static let hotKeyInUse = "That hotkey is in use"
 
     func setHotKey(_ combo: HotKeyCombo) {
         clipMessage = nil
-        guard hotKey.register(combo) else {
+        guard hotKey.register(combo, for: .replay) else {
             hotKeyProblem = Self.hotKeyInUse
             return
         }
         hotKeyProblem = nil
         hotKeyCombo = combo
         UserDefaults.standard.set(combo.stored, forKey: "replayHotKey")
+    }
+
+    func setBackgroundHotKey(_ combo: HotKeyCombo?) {
+        clipMessage = nil
+        guard let combo else {
+            hotKey.unregister(.backgroundOnly)
+            backgroundHotKeyCombo = nil
+            hotKeyProblem = nil
+            UserDefaults.standard.removeObject(forKey: "backgroundOnlyHotKey")
+            return
+        }
+        guard hotKey.register(combo, for: .backgroundOnly) else {
+            hotKeyProblem = Self.hotKeyInUse
+            return
+        }
+        hotKeyProblem = nil
+        backgroundHotKeyCombo = combo
+        UserDefaults.standard.set(combo.stored, forKey: "backgroundOnlyHotKey")
     }
 
     /// The hotkey: start the target, or go live when a replay is loading or playing.
@@ -413,8 +556,7 @@ import SwiftUI
     }
 
     func goLive() {
-        replayMessage = nil
-        clipMessage = nil
+        clearNotices()
         endReplay(.goLive)
     }
 
@@ -429,44 +571,42 @@ import SwiftUI
         clipMessage = nil
         let target = ReplayTarget.last(seconds: seconds)
         pipeline.snapshotRecent(seconds: Double(seconds)) { [weak self] footage in
-            DispatchQueue.main.async {
+            nonisolated(unsafe) let captured = footage
+            Task { @MainActor [weak self] in
                 guard let self else { return }
-                let length = footage.reduce(0) { $0 + $1.duration }
+                let length = captured.reduce(0) { $0 + $1.duration }
                 guard length >= ReplayConstants.minLength else {
-                    self.clipMessage = ReplayRefusal.notEnoughVideo.message
+                    self.setClipNotice(ReplayRefusal.notEnoughVideo.message)
                     return
                 }
-                self.save(footage, title: target.title)
+                self.save(captured, title: target.title)
             }
         }
     }
 
     private func save(_ footage: ReplayEngine.Footage, title: String) {
-        let store = clipStore
+        let store = clipsController.store
         let base = ClipStore.defaultBase(title, at: Date(), timeZone: .current)
+        nonisolated(unsafe) let captured = footage
         Task.detached(priority: .utility) { [weak self] in
             do {
                 let part = try store.newPartURL(base: base)
                 do {
-                    try await ClipFile.write(footage, to: part)
+                    try await ClipFile.write(captured, to: part)
                     _ = try store.publish(part: part, base: base)
                 } catch {
                     try? FileManager.default.removeItem(at: part)
                     throw error
                 }
-                await self?.clipsChanged()
+                await self?.clipsController.refresh()
             } catch {
                 await self?.showClipProblem("Couldn't save the clip")
             }
         }
     }
 
-    private func clipsChanged() {
-        clipsRevision += 1
-    }
-
     private func showClipProblem(_ message: String) {
-        clipMessage = message
+        setClipNotice(message)
         keptCurrentReplay = false  // a failed Keep can be tried again
     }
 
@@ -477,12 +617,12 @@ import SwiftUI
         do {
             var wasLoading = false
             if case .loading(_, .clip(clip.file), _) = replay.state { wasLoading = true }
-            let newFile = try clipStore.rename(clip.file, to: title)
+            let newFile = try clipsController.store.rename(clip.file, to: title)
             replay.clipRenamed(from: clip.file, to: newFile)
             setReplayTarget(replayTarget.afterRenaming(clip.file, to: newFile))
             // The read in flight has the old path, so start it again under the new one.
             if wasLoading { start(.clip(file: newFile), isHotkey: false) }
-            clipsChanged()
+            clipsController.refresh()
             return nil
         } catch let error as ClipNameError {
             return error.message
@@ -491,19 +631,21 @@ import SwiftUI
         }
     }
 
+    /// Deletes on disk first so a failed Trash operation never cancels an in-flight replay load.
     func deleteClip(_ clip: Clip) {
+        do {
+            try clipsController.store.delete(clip.file)
+        } catch {
+            setClipNotice("Couldn't delete the clip")
+            return
+        }
         if case .loading(_, .clip(clip.file), _) = replay.state {
             loadCancel?.cancel()
             loadCancel = nil
         }
         replay.clipRemoved(file: clip.file)
-        do {
-            try clipStore.delete(clip.file)
-            setReplayTarget(replayTarget.afterRemoving(file: clip.file))
-            clipsChanged()
-        } catch {
-            clipMessage = "Couldn't delete the clip"
-        }
+        setReplayTarget(replayTarget.afterRemoving(file: clip.file))
+        clipsController.refresh()
     }
 
     func useForHotkey(_ clip: Clip) {
@@ -515,102 +657,7 @@ import SwiftUI
     func openRecordSheet() {
         guard !replay.isActive else { return }
         clipMessage = nil
-        recordSheetOpen = true
-        cameraQuiet = false
-        recordingElapsed = 0
-        sheetOpenedAt = Date()
-        pipeline.setCameraWanted(true, device: currentSource())
-        sheetTimer?.invalidate()
-        sheetTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.sheetTick() }
-        }
-    }
-
-    /// Closing while recording stops and saves.
-    func closeRecordSheet() {
-        stopRecording()
-        recordingCountdown = nil
-        countdownEnds = nil
-        sheetTimer?.invalidate()
-        sheetTimer = nil
-        recordSheetOpen = false
-        pipeline.setCameraWanted(false, device: nil)
-    }
-
-    func beginCountdown() {
-        guard canRecord, !isRecording, countdownEnds == nil else { return }
-        countdownEnds = Date().addingTimeInterval(ReplayConstants.countdown)
-        recordingCountdown = Int(ReplayConstants.countdown)
-    }
-
-    private func sheetTick() {
-        let now = Date()
-        let last = pipeline.lastFrameAt ?? .distantPast
-        let quiet = now.timeIntervalSince(max(last, sheetOpenedAt)) >= 4
-        if quiet != cameraQuiet { cameraQuiet = quiet }
-        if let ends = countdownEnds {
-            let left = Int(ends.timeIntervalSince(now).rounded(.up))
-            if left <= 0 {
-                countdownEnds = nil
-                recordingCountdown = nil
-                if canRecord { startRecording() }
-            } else if left != recordingCountdown {
-                recordingCountdown = left
-            }
-        }
-        guard isRecording else { return }
-        recordingElapsed = now.timeIntervalSince(recordingStartedAt)
-        // The writer stops at the limit on a frame; this stops it if the camera has gone quiet.
-        if recordingElapsed >= ReplayConstants.maxLength { stopRecording() }
-    }
-
-    private func startRecording() {
-        let base = ClipStore.defaultBase("Recording", at: Date(), timeZone: .current)
-        do {
-            let url = try clipStore.newPartURL(base: base)
-            recordingPart = (url, base)
-            isRecording = true
-            recordingElapsed = 0
-            recordingStartedAt = Date()
-            pipeline.beginRecording(to: url)
-        } catch {
-            clipMessage = "Couldn't save the clip"
-        }
-    }
-
-    /// The webcam is going away or changing: no countdown carries on, and a recording stops and saves.
-    private func sourceLeaving() {
-        countdownEnds = nil
-        recordingCountdown = nil
-        stopRecording()
-    }
-
-    func stopRecording() {
-        guard isRecording, let part = recordingPart else { return }
-        isRecording = false
-        recordingPart = nil
-        let store = clipStore
-        pipeline.finishRecording { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                switch result {
-                case .success(let seconds) where seconds >= ReplayConstants.minLength:
-                    do {
-                        _ = try store.publish(part: part.url, base: part.base)
-                        self.clipsChanged()
-                    } catch {
-                        try? FileManager.default.removeItem(at: part.url)
-                        self.clipMessage = "Couldn't save the clip"
-                    }
-                case .success:
-                    try? FileManager.default.removeItem(at: part.url)
-                    self.clipMessage = "Clip too short"
-                case .failure(let error):
-                    try? FileManager.default.removeItem(at: part.url)
-                    self.clipMessage = error as? ClipWriteError == .noFrames ? "Clip too short" : "Couldn't save the clip"
-                }
-            }
-        }
+        recording.open()
     }
 
     private func setReplayTarget(_ target: ReplayTarget) {
@@ -620,14 +667,13 @@ import SwiftUI
     }
 
     private func start(_ target: ReplayTarget, isHotkey: Bool) {
-        replayMessage = nil
-        clipMessage = nil
-        let conditions = ReplayConditions(hasClient: capturing, recordSheetOpen: recordSheetOpen, recentVideoOn: holdRecent,
+        clearNotices()
+        let conditions = ReplayConditions(hasClient: lifecycle.isActive, recordSheetOpen: recording.isOpen, recentVideoOn: holdRecent,
                                           mode: mode, heldSeconds: pipeline.replay.heldSeconds)
         log.info("replay start \(target.stored, privacy: .public): held \(conditions.heldSeconds, privacy: .public) s, client \(conditions.hasClient, privacy: .public)")
         if let refusal = ReplayRules.refusal(for: target, given: conditions) {
             log.info("replay refused: \(refusal.message, privacy: .public)")
-            replayMessage = refusal.message
+            setReplayNotice(refusal.message)
             if isHotkey { NSSound.beep() }
             return
         }
@@ -636,12 +682,13 @@ import SwiftUI
         switch target {
         case .last(let seconds):
             pipeline.snapshotRecent(seconds: Double(seconds)) { [weak self] footage in
-                DispatchQueue.main.async { self?.loaded(footage, requestID: requestID) }
+                nonisolated(unsafe) let captured = footage
+                Task { @MainActor [weak self] in self?.loaded(captured, requestID: requestID) }
             }
         case .clip(let file):
             let cancel = CancelFlag()
             loadCancel = cancel
-            let url = clipStore.url(of: file)
+            let url = clipsController.store.url(of: file)
             Task.detached(priority: .utility) { [weak self] in
                 do {
                     let footage = try await ClipFile.read(from: url, isCancelled: { cancel.isCancelled })
@@ -670,13 +717,13 @@ import SwiftUI
 
     private func loadFailed(_ refusal: ReplayRefusal?, requestID: Int) {
         guard replay.loadFailed(requestID: requestID), let refusal else { return }
-        replayMessage = refusal.message
+        setReplayNotice(refusal.message)
     }
 
     private func playbackFailed() {
         guard replay.isOutputReplay else { return }
         endReplay(.goLive)
-        replayMessage = ReplayRefusal.badFile.message
+        setReplayNotice(ReplayRefusal.badFile.message)
     }
 
     private func endReplay(_ reason: ReplayEnd) {
@@ -688,12 +735,50 @@ import SwiftUI
         playingFootage = nil
         guard wasOutput else { return }
         pipeline.endReplay(fade: fades)
-        guard capturing, mode.needsCamera else { return }
+        guard lifecycle.isActive, mode.needsCamera else { return }
         if currentSource() != nil { watchdog.start(at: Date()) } else { useCurrentSource() }
     }
 
+    private func updateReplayHUD() {
+        if showReplayHUD, case .playing(let target) = replay.state {
+            replayHUD.update(visible: true, title: target.title)
+        } else if showReplayHUD, case .loading(_, _, let replacing?) = replay.state {
+            replayHUD.update(visible: true, title: replacing.title)
+        } else {
+            replayHUD.update(visible: false, title: nil)
+        }
+    }
+
     private func updateRecentHolding() {
-        pipeline.replay.holdsRecentVideo = ReplayRules.holdsRecentVideo(hasClient: capturing, toggle: holdRecent, mode: mode)
+        pipeline.replay.holdsRecentVideo = ReplayRules.holdsRecentVideo(
+            hasClient: lifecycle.isActive, toggle: holdRecent, mode: mode)
+    }
+
+    private func setReplayNotice(_ message: String) {
+        replayMessage = message
+        scheduleNoticeClear()
+    }
+
+    private func setClipNotice(_ message: String) {
+        clipMessage = message
+        scheduleNoticeClear()
+    }
+
+    private func clearNotices() {
+        noticeTimer?.invalidate()
+        noticeTimer = nil
+        replayMessage = nil
+        clipMessage = nil
+    }
+
+    private func scheduleNoticeClear() {
+        noticeTimer?.invalidate()
+        noticeTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.replayMessage = nil
+                self?.clipMessage = nil
+            }
+        }
     }
 
     func setLaunchAtLogin(_ on: Bool) {
@@ -714,19 +799,19 @@ import SwiftUI
     }
 
     private func setWantsCapture(_ wants: Bool) {
-        wantsCapture = wants
         if wants {
             if !UserDefaults.standard.bool(forKey: Self.hasSeenClientKey) {
                 UserDefaults.standard.set(true, forKey: Self.hasSeenClientKey)
                 setupProgressed()
             }
-            tryStartCapture()
         } else {
             endReplay(.clientLost)
             replayMessage = nil
-            stopCapture()
+            sinkFailures.reset()
             pipeline.wipeRecent()
         }
+        let actions = lifecycle.setWantsCapture(wants, needsCamera: mode.needsCamera, cameraAuthorized: cameraAuthorized == true)
+        run(actions)
     }
 
     private static let optOutKey = "loginItemOptedOut"
@@ -748,77 +833,89 @@ import SwiftUI
         checkDevicePresent(at: now)
         let failing = watcher.notReady || sinkFailures.isFailing(at: now)
         if notReady != failing { notReady = failing }
-        guard capturing, mode.needsCamera, !replay.isOutputReplay else { return }
+        guard lifecycle.isActive, mode.needsCamera, !replay.isOutputReplay else { return }
         if let last = pipeline.lastFrameAt { watchdog.frameDelivered(at: last) }
         if watchdog.isStalled(at: now) { captureStalled() }
     }
 
-    private func modeChanged() {
+    private func modeChanged(from oldMode: CameraMode) {
+        if oldMode != .backgroundOnly {
+            modeBeforeBackgroundOnly = oldMode
+        }
         UserDefaults.standard.set(mode.rawValue, forKey: "cameraMode")
         replayMessage = nil
         endReplay(.modeChanged)
         pipeline.setMode(mode)
-        updateRecentHolding()
-        guard capturing else { tryStartCapture(); return }
-        if mode.needsCamera {
-            if cameraAuthorized != true || currentSource() == nil { restartCapture(); return }
-            watchdog.start(at: Date())  // grace period while the webcam spins back up
-        } else {
-            watchdog.stop()
-            cameraUnavailable = false
-        }
+        if !mode.needsCamera { cameraUnavailable = false }
+        let device = currentSource()
+        let actions = lifecycle.modeChanged(
+            needsCamera: mode.needsCamera,
+            hasDevice: device != nil,
+            cameraAuthorized: cameraAuthorized == true
+        )
+        run(actions)
     }
 
-    private func tryStartCapture() {
-        let needsCamera = mode.needsCamera
-        guard wantsCapture, !capturing, !needsCamera || cameraAuthorized == true else { return }
-        let device = currentSource()
-        // With no camera the sink still connects, so clients see the background and never the idle image.
-        cameraUnavailable = needsCamera && device == nil
-        sink.queue.async { [weak self] in
-            guard let self else { return }
-            let ok = sink.connect()
-            DispatchQueue.main.async {
-                guard self.wantsCapture else {
-                    self.sink.queue.async { self.sink.disconnect() }
-                    return
-                }
-                self.sinkFailures.record(success: ok, at: Date())
-                if ok {
-                    self.capturing = true
-                    self.pipeline.startSending(device: device)
-                    if self.mode.needsCamera {
-                        if device != nil { self.watchdog.start(at: Date()) } else { self.scheduleRetry() }
+    private func run(_ actions: [CaptureLifecycle.Action]) {
+        updateRecentHolding()
+        for action in actions {
+            switch action {
+            case .cancelRetry:
+                retryTimer?.invalidate()
+                retryTimer = nil
+
+            case let .startConnect(generation):
+                let needsCamera = mode.needsCamera
+                let device = currentSource()
+                cameraUnavailable = needsCamera && device == nil
+                let sink = self.sink
+                sink.queue.async { [weak self] in
+                    let ok = sink.connect()
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.sinkFailures.record(success: ok, at: Date())
+                        let currentDevice = self.currentSource()
+                        let nextActions = self.lifecycle.connectFinished(
+                            generation: generation,
+                            succeeded: ok,
+                            hasDevice: currentDevice != nil,
+                            needsCamera: self.mode.needsCamera,
+                            cameraAuthorized: self.cameraAuthorized == true
+                        )
+                        self.run(nextActions)
                     }
-                } else {
-                    self.scheduleRetry()
                 }
+
+            case .disconnectSink:
+                sink.queue.async { [sink] in sink.disconnect() }
+
+            case let .startSending(_, needsCamera):
+                let device = currentSource()
+                cameraUnavailable = needsCamera && device == nil
+                pipeline.startSending(device: device)
+
+            case .stopSending:
+                pipeline.stopSending()
+
+            case .startWatchdog:
+                watchdog.start(at: Date())
+
+            case .stopWatchdog:
+                watchdog.stop()
+
+            case .scheduleRetry:
+                scheduleRetry()
+
+            case .updateCameraSource:
+                useCurrentSource()
             }
         }
-    }
-
-    private func stopCapture() {
-        retryTimer?.invalidate()
-        if !wantsCapture { sinkFailures.reset() }
-        guard capturing else { return }
-        capturing = false
-        watchdog.stop()
-        pipeline.stopSending()
-        sink.queue.async { [sink] in sink.disconnect() }
-    }
-
-    private func restartCapture() {
-        stopCapture()
-        tryStartCapture()
     }
 
     private func captureFailed() {
         log.info("sink failed; retrying")
         endReplay(.sinkFailed)
-        capturing = false
-        watchdog.stop()
-        pipeline.stopSending()
-        scheduleRetry()
+        run(lifecycle.sinkFailed())
     }
 
     /// No webcam frames since capture started or for the watchdog timeout: input setup failed,
@@ -830,36 +927,39 @@ import SwiftUI
 
     /// Points the webcam at the current source and restarts it, leaving the sink alone.
     private func useCurrentSource() {
-        guard capturing || recordSheetOpen else { return }
+        guard lifecycle.isActive || recording.isOpen || previewOpen else { return }
         if replay.isOutputReplay { return }
         let device = currentSource()
         pipeline.setSource(device)
-        guard capturing, mode.needsCamera else { return }
+        guard lifecycle.isActive, mode.needsCamera else { return }
         cameraUnavailable = device == nil
-        if device != nil {
-            watchdog.start(at: Date())
-        } else {
-            watchdog.stop()
-            scheduleRetry()
-        }
+        run(lifecycle.deviceRefreshed(hasDevice: device != nil, needsCamera: mode.needsCamera))
     }
 
     private func scheduleRetry() {
         retryTimer?.invalidate()
-        guard wantsCapture else { return }
+        guard lifecycle.wantsCapture else { return }
         retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if self.capturing { self.useCurrentSource() } else { self.tryStartCapture() }
+                if self.lifecycle.isActive {
+                    self.useCurrentSource()
+                } else {
+                    let actions = self.lifecycle.startIfPossible(
+                        needsCamera: self.mode.needsCamera,
+                        cameraAuthorized: self.cameraAuthorized == true
+                    )
+                    self.run(actions)
+                }
             }
         }
     }
 
     private func sourceDisconnected(_ uniqueID: String?) {
-        guard capturing || recordSheetOpen,
-              uniqueID == pipeline.activeDevice?.uniqueID || uniqueID == selectedSourceID else { return }
+        guard lifecycle.isActive || recording.isOpen || previewOpen,
+              uniqueID == pipeline.activeDeviceID || uniqueID == selectedSourceID else { return }
         if uniqueID == selectedSourceID { selectedSourceID = nil }
-        sourceLeaving()
+        recording.sourceLeaving()
         if replay.isOutputReplay {
             // A camera problem can't interrupt the loop. Going live re-arms the watchdog, which finds the webcam dead.
             pipeline.wipeRecent()

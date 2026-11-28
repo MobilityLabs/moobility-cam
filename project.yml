@@ -16,13 +16,14 @@ settings:
     CODE_SIGN_STYLE: Automatic
     ENABLE_HARDENED_RUNTIME: YES
     SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: complete
     MACOSX_DEPLOYMENT_TARGET: "14.0"
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1000000"
     # The extension's versions are separate from the app's, and rise only when Extension/ changes,
     # because macOS replaces it when either changes and replacing a running one can need a restart.
     EXTENSION_VERSION: "1.0"
-    EXTENSION_BUILD: "1000017"
+    EXTENSION_BUILD: "1000018"
 targets:
   MoobilityCam:
     type: application

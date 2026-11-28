@@ -4,7 +4,7 @@ import Foundation
 import os
 
 /// Output stream that Zoom/Meet/FaceTime read. Sends the newest app frame at 30 fps, or idle.png.
-final class SourceStream: NSObject, CMIOExtensionStreamSource {
+final class SourceStream: NSObject, CMIOExtensionStreamSource, @unchecked Sendable {
     private(set) var stream: CMIOExtensionStream!
     private let frames: FrameStore
     private let queue = DispatchQueue(label: "com.mobilitylabs.MoobilityCam.Extension.source")
@@ -13,6 +13,8 @@ final class SourceStream: NSObject, CMIOExtensionStreamSource {
     private var sendingIdle = true
     private var clientsObservation: NSKeyValueObservation?
     private var clientCount = 0
+    private var cachedFormat: CMFormatDescription?
+    private var cachedFormatKey: (width: Int, height: Int, pixelFormat: OSType)?
 
     init(frames: FrameStore) {
         self.frames = frames
@@ -95,13 +97,28 @@ final class SourceStream: NSObject, CMIOExtensionStreamSource {
         var timing = CMSampleTimingInfo(duration: MoobilityCamIDs.frameDuration,
                                         presentationTimeStamp: CMTime(value: CMTimeValue(hostNs), timescale: 1_000_000_000),
                                         decodeTimeStamp: .invalid)
-        var format: CMFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixels,
-                                                     formatDescriptionOut: &format)
-        guard let format else { return nil }
+        guard let format = formatDescription(for: pixels) else { return nil }
         var out: CMSampleBuffer?
         CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixels,
                                                  formatDescription: format, sampleTiming: &timing, sampleBufferOut: &out)
         return out
+    }
+
+    private func formatDescription(for pixels: CVPixelBuffer) -> CMFormatDescription? {
+        let key = (width: CVPixelBufferGetWidth(pixels),
+                   height: CVPixelBufferGetHeight(pixels),
+                   pixelFormat: CVPixelBufferGetPixelFormatType(pixels))
+        if let cached = cachedFormat, let existing = cachedFormatKey,
+           existing.width == key.width, existing.height == key.height, existing.pixelFormat == key.pixelFormat {
+            return cached
+        }
+        var format: CMFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixels,
+                                                     formatDescriptionOut: &format)
+        if let format {
+            cachedFormat = format
+            cachedFormatKey = key
+        }
+        return format
     }
 }

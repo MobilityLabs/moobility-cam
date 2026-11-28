@@ -4,21 +4,21 @@ import SwiftUI
 
 /// Mirrored raw preview, a 3 s countdown, and recording up to 5 minutes. What a call sees doesn't change.
 struct RecordSheet: View {
-    @ObservedObject var model: AppModel
+    @ObservedObject var recording: RecordingController
 
     var body: some View {
         VStack(spacing: 14) {
             ZStack {
-                CameraPreview(session: model.captureSession)
+                CameraPreview(session: recording.captureSession)
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
                     .background(Color.black)
-                if let count = model.recordingCountdown {
+                if let count = recording.countdown {
                     Text("\(count)")
                         .font(.system(size: 96, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white)
                         .shadow(radius: 8)
                 }
-                if let problem = model.recordProblem {
+                if let problem = recording.problemText {
                     Text(problem)
                         .font(.title3)
                         .foregroundStyle(.white)
@@ -27,23 +27,27 @@ struct RecordSheet: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
 
             HStack {
-                if model.isRecording {
-                    Label(ClipTime.text(model.recordingElapsed.rounded(.down)), systemImage: "record.circle")
+                if recording.isSaving {
+                    ProgressView().controlSize(.small)
+                    Text("Saving clip…").foregroundStyle(.secondary)
+                } else if recording.isRecording {
+                    Label(ClipTime.text(recording.elapsed.rounded(.down)), systemImage: "record.circle")
                         .foregroundStyle(.red)
                         .monospacedDigit()
                     Text("of 5:00").foregroundStyle(.secondary)
                 } else {
-                    Text(model.clipMessage ?? "Clips stay on this Mac.").foregroundStyle(.secondary)
+                    Text(recording.message ?? "Clips stay on this Mac.").foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(model.isRecording ? "Done" : "Close") { model.closeRecordSheet() }
+                Button(recording.isRecording ? "Done" : "Close") { recording.close() }
                     .keyboardShortcut(.cancelAction)
-                if !model.isRecording {
-                    Button("Start") { model.beginCountdown() }
+                    .disabled(recording.isSaving)
+                if !recording.isRecording {
+                    Button("Start") { recording.beginCountdown() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(!model.canRecord || model.recordingCountdown != nil)
+                        .disabled(!recording.canStartCountdown || recording.isSaving)
                 } else {
-                    Button("Stop") { model.stopRecording() }
+                    Button("Stop") { recording.stopRecording() }
                         .keyboardShortcut(.defaultAction)
                 }
             }
@@ -51,7 +55,6 @@ struct RecordSheet: View {
         .padding(16)
         .frame(width: 640)
     }
-
 }
 
 private struct CameraPreview: NSViewRepresentable {

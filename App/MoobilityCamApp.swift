@@ -28,6 +28,11 @@ struct MoobilityCamApp: App {
             MenuContent(model: model)
         }
 
+        Window("Preview", id: "preview") {
+            PreviewWindow(model: model)
+        }
+        .defaultSize(width: 760, height: 520)
+
         Window("Backgrounds", id: "backgrounds") {
             BackgroundsWindow(background: model.background)
         }
@@ -37,5 +42,10 @@ struct MoobilityCamApp: App {
             ClipsWindow(model: model)
         }
         .defaultSize(width: 720, height: 520)
+
+        Window("Diagnostics", id: "diagnostics") {
+            DiagnosticsWindow(model: model)
+        }
+        .defaultSize(width: 480, height: 420)
     }
 }

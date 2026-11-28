@@ -186,4 +186,15 @@ private let fridayAfternoon = TimingRule.weekly(days: [6], window: .timed(start:
         #expect(lib.effective(at: now, override: o, timeZone: ny).first?.id == "season:winter")
         #expect(lib.effective(at: now, override: o, timeZone: ny).dropFirst().first?.id == "daily.png")
     }
+
+    @Test func onceRuleRanksBelowWeeklyAndAboveHoliday() {
+        let lib = Library(photos: [
+            photo("holiday", [.holiday(id: .christmas, leadDays: 0)]),
+            photo("event", [.once(start: day(2026, 12, 25), end: day(2026, 12, 25))]),
+            photo("week", [.weekly(days: [6], window: .allDay)]),
+        ], southern: false)
+        // Dec 25, 2026 is a Friday (weekday 6).
+        let at = Fixture.date(2026, 12, 25, 12, 0, 0)
+        #expect(ids(lib.ranked(at: at, timeZone: ny)) == ["week.png", "event.png", "holiday.png", "season:winter"])
+    }
 }

@@ -1,5 +1,5 @@
-import CoreMediaIO
-import CoreMedia
+@preconcurrency import CoreMediaIO
+@preconcurrency import CoreMedia
 import Foundation
 
 /// Fixed identifiers shared with the app (spec § Global Constraints).
@@ -22,10 +22,10 @@ enum MoobilityCamIDs {
         return desc!
     }()
 
-    static let streamFormat = CMIOExtensionStreamFormat(formatDescription: videoFormat,
-                                                        maxFrameDuration: frameDuration,
-                                                        minFrameDuration: frameDuration,
-                                                        validFrameDurations: nil)
+    nonisolated(unsafe) static let streamFormat = CMIOExtensionStreamFormat(formatDescription: videoFormat,
+                                                                            maxFrameDuration: frameDuration,
+                                                                            minFrameDuration: frameDuration,
+                                                                            validFrameDurations: nil)
 }
 
 /// Current host-clock time in nanoseconds (the timebase CMIO uses for hostTimeInNanoseconds).

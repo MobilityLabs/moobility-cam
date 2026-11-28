@@ -1,16 +1,23 @@
-import CoreMedia
-import CoreMediaIO
+@preconcurrency import CoreMedia
+@preconcurrency import CoreMediaIO
 import Foundation
 import os
 
 /// Input stream the Moobility Cam app feeds composited frames into.
-final class SinkStream: NSObject, CMIOExtensionStreamSource {
+final class SinkStream: NSObject, CMIOExtensionStreamSource, @unchecked Sendable {
+    private enum State {
+        case stopped
+        case running(generation: Int, client: CMIOExtensionClient)
+    }
+
     private(set) var stream: CMIOExtensionStream!
     private let frames: FrameStore
     private let queue = DispatchQueue(label: "com.mobilitylabs.MoobilityCam.Extension.sink")
     private let log = Logger(subsystem: "com.mobilitylabs.MoobilityCam.Extension", category: "Sink")
-    private var client: CMIOExtensionClient?
-    private var running = false
+    private var authorizedClient: CMIOExtensionClient?
+    private var state: State = .stopped
+    private var nextGeneration = 0
+    private var emptyPolls = 0
 
     init(frames: FrameStore) {
         self.frames = frames
@@ -44,45 +51,60 @@ final class SinkStream: NSObject, CMIOExtensionStreamSource {
 
     func authorizedToStartStream(for client: CMIOExtensionClient) -> Bool {
         guard ClientCheck.isOurApp(client) else { return false }
-        queue.sync { self.client = client }
+        queue.sync { self.authorizedClient = client }
         return true
     }
 
     func startStream() throws {
         queue.async { [self] in
-            running = true
-            log.info("sink started")
-            consumeNext()
+            guard let client = authorizedClient else { return }
+            nextGeneration &+= 1
+            let generation = nextGeneration
+            state = .running(generation: generation, client: client)
+            emptyPolls = 0
+            log.info("sink started (gen \(generation, privacy: .public))")
+            consumeNext(generation: generation)
         }
     }
 
     func stopStream() throws {
         queue.async { [self] in
-            running = false
+            state = .stopped
+            authorizedClient = nil
+            emptyPolls = 0
+            frames.clear()
             log.info("sink stopped")
         }
     }
 
     // MARK: Consume loop
 
-    private func consumeNext() {
-        guard running, let client else { return }
+    private func consumeNext(generation: Int) {
+        guard case let .running(currentGen, client) = state, currentGen == generation else { return }
         stream.consumeSampleBuffer(from: client) { [weak self] buffer, sequence, _, hasMore, error in
             guard let self else { return }
+            nonisolated(unsafe) let sampleBuffer = buffer
             self.queue.async {
+                guard case let .running(activeGen, _) = self.state, activeGen == generation else { return }
                 let now = hostTimeNs()
-                if let buffer {
-                    self.frames.store(buffer, at: now)
+                let gotFrame = sampleBuffer != nil
+                if let sampleBuffer {
+                    self.emptyPolls = 0
+                    self.frames.store(sampleBuffer, at: now)
                     self.stream.notifyScheduledOutputChanged(
                         CMIOExtensionScheduledOutput(sequenceNumber: sequence, hostTimeInNanoseconds: now))
+                } else {
+                    self.emptyPolls = min(self.emptyPolls + 1, 16)
                 }
                 if let error { self.log.debug("consume error: \(error.localizedDescription, privacy: .public)") }
-                guard self.running else { return }
                 if hasMore {
-                    self.consumeNext()
+                    self.consumeNext(generation: generation)
                 } else {
-                    // Nothing queued yet: poll again at twice the frame rate.
-                    self.queue.asyncAfter(deadline: .now() + .milliseconds(16)) { self.consumeNext() }
+                    // Align near the 30 fps frame cadence when active; back off when idle.
+                    let delayMs = gotFrame ? 28 : (self.emptyPolls < 4 ? 25 : 50)
+                    self.queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) {
+                        self.consumeNext(generation: generation)
+                    }
                 }
             }
         }

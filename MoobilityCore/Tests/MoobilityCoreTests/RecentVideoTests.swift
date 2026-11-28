@@ -106,5 +106,22 @@ import Testing
 
     @Test func emptyStoreWindowIsEmpty() {
         #expect(RecentVideo<Int>().window(last: 10).isEmpty)
+        #expect(RecentVideo<Int>().isEmpty)
+    }
+
+    @Test func ringBufferCompactionPreservesOrderAndWindow() {
+        var v = RecentVideo<Int>(maxDuration: 10)
+        for i in 0..<3000 {
+            v.append(i, captureTime: Double(i) / 30, isKeyframe: i % 30 == 0, startsRun: i == 0, byteCount: 10)
+        }
+        #expect(!v.isEmpty)
+        #expect(v.count == v.frames.count)
+        #expect(v.frames.first?.isKeyframe == true)
+        #expect(v.frames.last?.payload == 2999)
+        #expect(v.totalDuration <= 10.05)
+        let w = v.window(last: 3.0)
+        #expect(w.first?.isKeyframe == true)
+        #expect(w.last?.payload == 2999)
+        #expect(w.reduce(0) { $0 + $1.duration } >= 3.0)
     }
 }

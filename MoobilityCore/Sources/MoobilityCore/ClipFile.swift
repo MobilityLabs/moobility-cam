@@ -57,6 +57,26 @@ public final class ClipWriter: @unchecked Sendable {
         return true
     }
 
+    /// Async variant of `append` that yields with `Task.sleep` instead of blocking a Swift concurrency pool thread.
+    public func appendAsync(_ sample: CMSampleBuffer, at time: CMTime) async throws -> Bool {
+        if let firstTime, (time - firstTime).seconds >= maxDuration { return false }
+        let input = try inputStarting(with: sample, at: time)
+
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
+        var retimed: CMSampleBuffer?
+        let status = CMSampleBufferCreateCopyWithNewTiming(
+            allocator: nil, sampleBuffer: sample, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+            sampleBufferOut: &retimed)
+        guard status == noErr, let retimed else { throw ClipWriteError.failed }
+
+        while !input.isReadyForMoreMediaData {
+            guard writer.status == .writing else { throw writer.error ?? ClipWriteError.failed }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        guard input.append(retimed) else { throw writer.error ?? ClipWriteError.failed }
+        return true
+    }
+
     /// The file is complete on return.
     public func finish(endTime: CMTime) async throws {
         guard let input else {
@@ -97,7 +117,7 @@ public enum ClipFile {
         var seconds = 0.0
         do {
             for frame in frames {
-                _ = try writer.append(frame.payload, at: CMTime(seconds: seconds, preferredTimescale: 600))
+                _ = try await writer.appendAsync(frame.payload, at: CMTime(seconds: seconds, preferredTimescale: 600))
                 seconds += frame.duration
             }
             try await writer.finish(endTime: CMTime(seconds: seconds, preferredTimescale: 600))
@@ -105,6 +125,33 @@ public enum ClipFile {
             writer.cancel()
             throw error
         }
+    }
+
+    /// Losslessly trims `source` to `[startSeconds, endSeconds]` (snapping the start back to the nearest keyframe)
+    /// and writes the trimmed clip to `destination` without re-encoding.
+    public static func trim(from source: URL, to destination: URL, startSeconds: Double, endSeconds: Double) async throws -> Double {
+        let frames = try await read(from: source, minDuration: 0)
+        var starts: [Double] = []
+        starts.reserveCapacity(frames.count)
+        var cursor = 0.0
+        for frame in frames {
+            starts.append(cursor)
+            cursor += frame.duration
+        }
+        let clampedStart = max(0, min(startSeconds, cursor))
+        let clampedEnd = max(clampedStart, min(endSeconds, cursor))
+
+        var startIndex = starts.firstIndex { $0 >= clampedStart } ?? max(frames.count - 1, 0)
+        while startIndex > 0, !frames[startIndex].isKeyframe {
+            startIndex -= 1
+        }
+        let endIndex = starts.lastIndex { $0 < clampedEnd } ?? startIndex
+        guard endIndex >= startIndex else { throw ClipReadError.tooShort }
+        let slice = Array(frames[startIndex...endIndex])
+        let total = slice.reduce(0) { $0 + $1.duration }
+        guard total >= ReplayConstants.minLength - 0.05 else { throw ClipReadError.tooShort }
+        try await write(slice, to: destination)
+        return total
     }
 
     /// Reads a clip's encoded frames without decoding them. Every limit and the cancel flag

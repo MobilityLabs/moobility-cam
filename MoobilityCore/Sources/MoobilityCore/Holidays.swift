@@ -23,13 +23,12 @@ public enum Holidays {
 
     public static func isShowing(_ id: HolidayID, on day: CivilDay, leadDays: Int) -> Bool {
         let row = HolidayRow.row(for: id)
-        var anchor = day.adding(days: -row.offset - row.maxLength + 1)
-        let last = day.adding(days: -row.offset + leadDays)
-        while anchor <= last {
-            if row.isAnchor(anchor), row.span(anchor: anchor, leadDays: leadDays).contains(day) {
-                return true
+        // Check cached spans for this Gregorian year and adjacent years (handles cross-New-Year holidays and lead days).
+        for year in (day.year - 1)...(day.year + 1) {
+            for span in HolidayCache.spans(for: id, year: year, row: row) {
+                let withLead = span.lowerBound.adding(days: -leadDays)...span.upperBound
+                if withLead.contains(day) { return true }
             }
-            anchor = anchor.adding(days: 1)
         }
         return false
     }
@@ -37,14 +36,10 @@ public enum Holidays {
     /// The first span ending on or after `day`, without lead days; nil past a table's last year.
     public static func nextSpan(_ id: HolidayID, from day: CivilDay) -> ClosedRange<CivilDay>? {
         let row = HolidayRow.row(for: id)
-        var anchor = day.adding(days: -row.offset - row.maxLength + 1)
-        // Occurrences are at most about 400 days apart; look well past that before giving up.
-        for _ in 0..<(row.maxLength + 800) {
-            if row.isAnchor(anchor) {
-                let span = row.span(anchor: anchor, leadDays: 0)
+        for year in (day.year - 1)...(day.year + 2) {
+            for span in HolidayCache.spans(for: id, year: year, row: row) {
                 if span.upperBound >= day { return span }
             }
-            anchor = anchor.adding(days: 1)
         }
         return nil
     }
@@ -224,5 +219,73 @@ private struct HolidayRow: Sendable {
         case .newYear:
             return HolidayRow(name: "New Year", approximate: false, source: .fixed(month: 12, day: 31), offset: 0, length: .days(2))
         }
+    }
+}
+
+/// Thread-safe cache of holiday spans (anchored in a given Gregorian year) so repeated `dayPlan` / `isShowing`
+/// checks avoid re-running hundreds of non-Gregorian `Calendar.dateComponents` calls.
+private enum HolidayCache {
+    private struct Key: Hashable {
+        let id: HolidayID
+        let year: Int
+    }
+
+    private final class Store: @unchecked Sendable {
+        let lock = NSLock()
+        var entries: [Key: [ClosedRange<CivilDay>]] = [:]
+    }
+
+    private static let store = Store()
+
+    static func spans(for id: HolidayID, year: Int, row: HolidayRow) -> [ClosedRange<CivilDay>] {
+        let key = Key(id: id, year: year)
+        store.lock.lock()
+        if let cached = store.entries[key] {
+            store.lock.unlock()
+            return cached
+        }
+        store.lock.unlock()
+
+        let computed = computeSpans(year: year, row: row)
+        store.lock.lock()
+        store.entries[key] = computed
+        store.lock.unlock()
+        return computed
+    }
+
+    private static func computeSpans(year: Int, row: HolidayRow) -> [ClosedRange<CivilDay>] {
+        var out: [ClosedRange<CivilDay>] = []
+        switch row.source {
+        case let .fixed(month, day):
+            let anchor = CivilDay(year: year, month: month, day: day)
+            out.append(row.span(anchor: anchor, leadDays: 0))
+        case .easter:
+            // Scan only March 22 – April 25.
+            var d = CivilDay(year: year, month: 3, day: 22)
+            let end = CivilDay(year: year, month: 4, day: 25)
+            while d <= end {
+                if row.isAnchor(d) { out.append(row.span(anchor: d, leadDays: 0)); break }
+                d = d.adding(days: 1)
+            }
+        case let .nthWeekday(n, _, month):
+            var d = CivilDay(year: year, month: month, day: (n - 1) * 7 + 1)
+            let end = CivilDay(year: year, month: month, day: min(n * 7, 31))
+            while d <= end {
+                if row.isAnchor(d) { out.append(row.span(anchor: d, leadDays: 0)); break }
+                d = d.adding(days: 1)
+            }
+        case let .table(days):
+            for anchor in days.filter({ $0.year == year }).sorted() {
+                out.append(row.span(anchor: anchor, leadDays: 0))
+            }
+        case .hebrew, .ummAlQura, .chinese:
+            var d = CivilDay(year: year, month: 1, day: 1)
+            let end = CivilDay(year: year, month: 12, day: 31)
+            while d <= end {
+                if row.isAnchor(d) { out.append(row.span(anchor: d, leadDays: 0)) }
+                d = d.adding(days: 1)
+            }
+        }
+        return out
     }
 }
