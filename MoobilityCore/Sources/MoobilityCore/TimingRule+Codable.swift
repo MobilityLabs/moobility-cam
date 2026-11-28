@@ -31,7 +31,20 @@ extension TimingRule: Codable {
             return value
         }
 
+        func civilDay(_ key: CodingKeys) throws -> CivilDay {
+            guard let value = try Self.parseCivilDay(container.decode(String.self, forKey: key)) else {
+                throw corrupt(key, "expected a real date as YYYY-MM-DD")
+            }
+            return value
+        }
+
         switch try container.decode(String.self, forKey: .kind) {
+        case "once":
+            let start = try civilDay(.start)
+            let end = try civilDay(.end)
+            guard start <= end else { throw corrupt(.end, "end must not precede start") }
+            self = .once(start: start, end: end)
+
         case "yearly":
             self = .yearly(start: try monthDay(.start), end: try monthDay(.end))
 
@@ -73,6 +86,12 @@ extension TimingRule: Codable {
         }
 
         switch self {
+        case let .once(start, end):
+            guard Self.isValid(start), Self.isValid(end), start <= end else { throw invalid("date out of range") }
+            try container.encode("once", forKey: .kind)
+            try container.encode(Self.format(start), forKey: .start)
+            try container.encode(Self.format(end), forKey: .end)
+
         case let .yearly(start, end):
             guard Self.isValid(start), Self.isValid(end) else { throw invalid("date out of range") }
             try container.encode("yearly", forKey: .kind)
@@ -111,6 +130,25 @@ extension TimingRule: Codable {
 
     private static func isValid(_ monthDay: MonthDay) -> Bool {
         (1...12).contains(monthDay.month) && (1...monthLengths[monthDay.month - 1]).contains(monthDay.day)
+    }
+
+    private static func isValid(_ day: CivilDay) -> Bool {
+        guard (1...9999).contains(day.year), (1...12).contains(day.month) else { return false }
+        let isLeap = (day.year % 4 == 0 && day.year % 100 != 0) || day.year % 400 == 0
+        let maxDay = day.month == 2 ? (isLeap ? 29 : 28) : monthLengths[day.month - 1]
+        return (1...maxDay).contains(day.day)
+    }
+
+    private static func format(_ day: CivilDay) -> String {
+        String(format: "%04d-%02d-%02d", day.year, day.month, day.day)
+    }
+
+    private static func parseCivilDay(_ text: String) -> CivilDay? {
+        let parts = text.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0].count == 4, parts[0].allSatisfy({ ("0"..."9").contains($0) }),
+              let year = Int(parts[0]), let month = twoDigits(parts[1]), let day = twoDigits(parts[2]) else { return nil }
+        let value = CivilDay(year: year, month: month, day: day)
+        return isValid(value) ? value : nil
     }
 
     private static func format(_ monthDay: MonthDay) -> String {

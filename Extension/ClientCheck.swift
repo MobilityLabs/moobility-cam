@@ -12,6 +12,7 @@ enum ClientCheck {
     static let installedExecutable = "/Applications/MoobilityCam.app/Contents/MacOS/MoobilityCam"
 
     private static let log = Logger(subsystem: "com.mobilitylabs.MoobilityCam.Extension", category: "ClientCheck")
+    private static let ownTeam: String? = KernelSignature.teamID(of: getpid())
 
     /// False on any error. Asks the kernel about the running process, because the sandbox denies the Security
     /// framework's checks (they re-read the file from disk), and a file-read exception crashes the extension at
@@ -42,7 +43,7 @@ enum ClientCheck {
             log.error("refused pid \(pid, privacy: .public): signature flags \(String(flags, radix: 16), privacy: .public)")
             return false
         }
-        guard let ownTeam = KernelSignature.teamID(of: getpid()) else {
+        guard let ownTeam else {
             log.error("refused pid \(pid, privacy: .public): can't read this extension's team")
             return false
         }

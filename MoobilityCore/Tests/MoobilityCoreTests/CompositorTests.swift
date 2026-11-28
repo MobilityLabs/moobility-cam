@@ -182,9 +182,54 @@ private func near(_ a: (Int, Int, Int), _ b: (Int, Int, Int), _ tol: Int = 3) ->
 
     @Test func onlyBackgroundOnlyModeLeavesTheWebcamOff() {
         #expect(CameraMode.overBackground.needsCamera)
+        #expect(CameraMode.blurredBackground.needsCamera)
         #expect(CameraMode.plainCamera.needsCamera)
         #expect(!CameraMode.backgroundOnly.needsCamera)
-        #expect(CameraMode.allCases.count == 3)
+        #expect(CameraMode.allCases.count == 4)
+    }
+
+    @Test func blurredModeKeepsPersonSharpAndBlursBackground() {
+        let c = Compositor()
+        let black = CIColor(red: 0, green: 0, blue: 0)
+        // Sharp stripe on the right (room) and solid red on the left (person).
+        let stripe = solid(white, 10, 720)
+            .transformed(by: CGAffineTransform(translationX: 960, y: 0))
+        let camera = stripe.composited(over: solid(red, 640, 720).composited(over: solid(black, 1280, 720)))
+        let mask = solid(white, 640, 720).composited(over: solid(black, 1280, 720))
+        let out = c.blurred(camera: camera, mask: mask, radius: 20)
+        let pb = makeBuffer()
+        c.render(out, into: pb)
+        #expect(near(pixel(pb, 320, 360), (255, 0, 0), 5))
+        // The 10px white stripe at x=965 is heavily blurred into the black background.
+        let blurredStripe = pixel(pb, 965, 360)
+        #expect(blurredStripe.0 < 140, "expected blurred background stripe, got \(blurredStripe)")
+    }
+
+    @Test func blurredModeWithNilMaskNeverShowsSharpRoom() {
+        let c = Compositor()
+        let black = CIColor(red: 0, green: 0, blue: 0)
+        let stripe = solid(white, 10, 720).transformed(by: CGAffineTransform(translationX: 635, y: 0))
+        let camera = stripe.composited(over: solid(black, 1280, 720))
+        let pb = makeBuffer()
+        c.render(c.blurred(camera: camera, mask: nil, radius: 20), into: pb)
+        let center = pixel(pb, 640, 360)
+        #expect(center.0 < 140, "nil mask must blur whole frame, got \(center)")
+    }
+
+    @Test func mirrorFlipsPersonWithoutFlippingBackground() {
+        let c = Compositor()
+        let green = CIColor(red: 0, green: 1, blue: 0)
+        let black = CIColor(red: 0, green: 0, blue: 0)
+        // Background: blue on left half, green on right half.
+        let bg = solid(blue, 640, 720).composited(over: solid(green, 1280, 720))
+        c.setBackground(bg)
+        // Person on left quarter of camera (x 0...320). Mirrored -> moves to right quarter (x 960...1280).
+        let camera = solid(red, 320, 720).composited(over: solid(black, 1280, 720))
+        let mask = solid(white, 320, 720).composited(over: solid(black, 1280, 720))
+        let pb = makeBuffer()
+        c.render(c.composite(camera: camera, mask: mask, mirror: true), into: pb)
+        #expect(near(pixel(pb, 1120, 360), (255, 0, 0), 10), "mirrored person should be on the right")
+        #expect(near(pixel(pb, 160, 360), (0, 0, 255), 10), "background left should remain blue (not mirrored)")
     }
 
     @Test func lowResolutionMaskIsScaledToCamera() {

@@ -102,14 +102,15 @@ public struct Library: Sendable {
         return ordered + [.season(Season.current(on: day, southern: southern))]
     }
 
-    /// Lower sorts first. Yearly rules break ties by how many days they cover.
+    /// Lower sorts first. One-off and yearly rules break ties by how many days they cover.
     private static func rank(of rule: TimingRule, day: CivilDay, minute: Int) -> (rank: Int, length: Int)? {
         guard rule.matches(day: day, minute: minute) else { return nil }
         switch rule {
         case .weekly: return (1, 0)
-        case .holiday: return (2, 0)
-        case .yearly: return (3, rule.yearlyLength ?? 366)
-        case .everyDay: return (4, 0)
+        case .once: return (2, rule.onceLength ?? Int.max)
+        case .holiday: return (3, 0)
+        case .yearly: return (4, rule.yearlyLength ?? 366)
+        case .everyDay: return (5, 0)
         }
     }
 

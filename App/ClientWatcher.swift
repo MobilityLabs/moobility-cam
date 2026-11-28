@@ -7,6 +7,7 @@ import MoobilityCore
     var onChange: ((Bool) -> Void)?
     /// Set while the Moobility Cam device/stream can't be found; drives "Moobility Cam not ready" after 10 s.
     private(set) var lookupFailingSince: Date?
+    private(set) var lastClientCount: Int = 0
     var onLookupStateChange: (() -> Void)?
 
     private var gate = CaptureGate()
@@ -40,6 +41,7 @@ import MoobilityCore
             sourceStream = CMIOLookup.stream(of: device, direction: CMIOLookup.directionSource)
         }
         let count = sourceStream.flatMap { CMIOLookup.clientCount(sourceStream: $0) }
+        lastClientCount = count ?? 0
         if count == nil {
             sourceStream = nil  // stale ID after an extension restart; look up again next tick
             if lookupFailingSince == nil { lookupFailingSince = now }

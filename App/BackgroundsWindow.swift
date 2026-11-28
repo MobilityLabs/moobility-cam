@@ -46,8 +46,10 @@ struct BackgroundsWindow: View {
                 Button("+ Add photos", action: choosePhotos).buttonStyle(.borderedProminent)
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            background.refresh()
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if (note.object as? NSWindow)?.title == "Backgrounds" {
+                background.refresh()
+            }
         }
     }
 
@@ -73,7 +75,7 @@ private struct UpcomingStrip: View {
     private static let days = 30
 
     var body: some View {
-        let plan = background.library.dayPlan(from: Date(), days: Self.days, timeZone: .current)
+        let plan = background.upcomingPlan
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text("Next 30 days")

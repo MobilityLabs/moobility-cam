@@ -8,6 +8,15 @@ extension TimingRule {
         case .everyDay:
             return "Every day"
 
+        case let .once(start, end):
+            if start == end {
+                return "Once · \(Self.monthName(start.month)) \(start.day), \(start.year)"
+            }
+            if start.year == end.year {
+                return "Once · \(Self.dateRangeText(MonthDay(month: start.month, day: start.day), MonthDay(month: end.month, day: end.day))), \(start.year)"
+            }
+            return "Once · \(Self.monthName(start.month)) \(start.day), \(start.year)–\(Self.monthName(end.month)) \(end.day), \(end.year)"
+
         case let .yearly(start, end):
             return "Every year · " + Self.dateRangeText(start, end)
 

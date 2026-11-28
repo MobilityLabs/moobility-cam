@@ -11,13 +11,17 @@ final class SinkConnection: @unchecked Sendable {  // confined to `queue`
 
     let queue = DispatchQueue(label: "com.mobilitylabs.MoobilityCam.sink")
     private(set) var state: State = .disconnected
-    var onFailure: (() -> Void)?
+    private var _onFailure: (@Sendable () -> Void)?
 
     private let log = Logger(subsystem: "com.mobilitylabs.MoobilityCam", category: "Sink")
     private var device: CMIOObjectID = 0
     private var stream: CMIOStreamID = 0
     private var bufferQueue: CMSimpleQueue?
     private var health = SinkHealth()
+
+    func setOnFailure(_ handler: (@Sendable () -> Void)?) {
+        queue.async { [self] in _onFailure = handler }
+    }
 
     /// device → sink stream → buffer queue → start. Returns false (and stays disconnected) on any failure.
     func connect() -> Bool {
@@ -78,6 +82,6 @@ final class SinkConnection: @unchecked Sendable {  // confined to `queue`
     private func fail(_ reason: String) {
         log.error("\(reason, privacy: .public)")
         disconnect()
-        onFailure?()
+        _onFailure?()
     }
 }

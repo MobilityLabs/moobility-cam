@@ -1,8 +1,21 @@
 @preconcurrency import AVFoundation
+@preconcurrency import CoreMedia
 import CoreImage
 import MoobilityCore
 import os
 import Vision
+
+/// Snapshot of live pipeline metrics for the Diagnostics window.
+struct PipelineStats: Sendable {
+    var fps: Double = 0
+    var segmentationMs: Double = 0
+    var sourceWidth: Int = 0
+    var sourceHeight: Int = 0
+    var activeDeviceName: String?
+    var usesHEVC: Bool = false
+    var heldSeconds: Double = 0
+    var heldBytes: Int = 0
+}
 
 /// Webcam → person mask → composite over the background → SinkConnection.
 /// Camera frames and filler frames are produced on `sink.queue`, so `sink.send` is called on its own queue.
@@ -25,17 +38,44 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var sequenceHandler = VNSequenceRequestHandler()
     private var lastMask: CIImage?
     private var pool: CVPixelBufferPool?
-    private var lastOutput: CVPixelBuffer?   // sink.queue; the most recent frame sent
-    private var fadeFrom: CVPixelBuffer?     // sink.queue
-    private var fade: ReplayFade?            // sink.queue
+    private var cachedOutputFormat: CMFormatDescription?     // sink.queue
+    private var cachedStaticBackground: CVPixelBuffer?       // sink.queue; reused when fade == nil
+    private var lastOutput: CVPixelBuffer?                   // sink.queue; the most recent frame sent
+    private var fadeFrom: CVPixelBuffer?                     // sink.queue
+    private var fade: ReplayFade?                            // sink.queue
+
+    // Diagnostics accumulators (sink.queue)
+    private var fpsWindowStart: Double = 0
+    private var fpsFrameCount: Int = 0
+    private var emaSegMs: Double = 0
 
     private let flagLock = NSLock()
     private var _mode: CameraMode = .overBackground
+    private var _mirror = false
+    private var _quality: SegmentationQuality = .balanced
     private var _lastFrameAt: Date?
     private var _sending = false
+    private var _previewing = false
+    private var _activeDeviceID: String?
+    private var _activeDeviceName: String?
+    private var _onPreviewBuffer: (@Sendable (CVPixelBuffer) -> Void)?
+    private var _stats = PipelineStats()
 
     var mode: CameraMode {
         flagLock.lock(); defer { flagLock.unlock() }; return _mode
+    }
+
+    var mirror: Bool {
+        flagLock.lock(); defer { flagLock.unlock() }; return _mirror
+    }
+
+    var segmentationQuality: SegmentationQuality {
+        flagLock.lock(); defer { flagLock.unlock() }; return _quality
+    }
+
+    /// Thread-safe active camera unique ID (replaces unsynchronized `activeDevice`).
+    var activeDeviceID: String? {
+        flagLock.lock(); defer { flagLock.unlock() }; return _activeDeviceID
     }
 
     /// When the webcam last delivered a frame; read from main by AppModel's stall check.
@@ -43,9 +83,23 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         flagLock.lock(); defer { flagLock.unlock() }; return _lastFrameAt
     }
 
-    private(set) var activeDevice: AVCaptureDevice?
+    /// Thread-safe snapshot of live pipeline telemetry.
+    func stats() -> PipelineStats {
+        flagLock.lock(); var s = _stats; s.activeDeviceName = _activeDeviceName; flagLock.unlock()
+        s.usesHEVC = replay.usesHEVC
+        s.heldSeconds = replay.heldSeconds
+        s.heldBytes = replay.heldBytes
+        return s
+    }
+
+    /// Registers a live composited preview callback (invoked only while `previewWanted` is true).
+    func setPreviewHandler(_ handler: (@Sendable (CVPixelBuffer) -> Void)?) {
+        flagLock.lock(); _onPreviewBuffer = handler; flagLock.unlock()
+    }
+
     private var device: AVCaptureDevice?  // sessionQueue
     private var cameraWanted = false      // sessionQueue; the Record sheet's demand
+    private var previewWanted = false     // sessionQueue; the Live Preview window's demand
     private var filler: DispatchSourceTimer?  // sink.queue
     /// For the Record sheet's preview layer.
     var captureSession: AVCaptureSession { session }
@@ -82,37 +136,60 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
 
     func setBackground(_ image: CIImage) {
         compositor.setBackground(image)
+        sink.queue.async { [self] in
+            cachedStaticBackground = nil
+        }
     }
 
-    /// Starts sending frames. With `device` nil the filler sends the background until `setSource` gives it a camera.
+    /// Starts sending frames to the virtual camera sink. With `device` nil the filler sends the background.
     func startSending(device: AVCaptureDevice?) {
         flagLock.lock(); _sending = true; flagLock.unlock()
         sessionQueue.async { [self] in
             self.device = device
             updateCamera()
         }
-        sink.queue.async { [self] in startFiller() }
+        sink.queue.async { [self] in ensureFillerRunning() }
     }
 
     func stopSending() {
         flagLock.lock(); _sending = false; flagLock.unlock()
         sessionQueue.async { [self] in updateCamera() }
         sink.queue.async { [self] in
-            filler?.cancel()
-            filler = nil
+            stopFillerIfUnused()
             // Nothing from this call may fade into the next one.
             lastOutput = nil
             fadeFrom = nil
             fade = nil
+            replay.releaseEncoderIfIdle()
+        }
+    }
+
+    /// Turns on/off live composited preview (works even with no call app connected, without touching the sink).
+    func setPreviewWanted(_ wanted: Bool, device: AVCaptureDevice?) {
+        flagLock.lock(); _previewing = wanted; flagLock.unlock()
+        sessionQueue.async { [self] in
+            previewWanted = wanted
+            if wanted, device?.uniqueID != self.device?.uniqueID {
+                stopSession()
+                self.device = device
+            } else if wanted, self.device == nil {
+                self.device = device
+            }
+            updateCamera()
+        }
+        sink.queue.async { [self] in
+            if wanted { ensureFillerRunning() } else { stopFillerIfUnused() }
         }
     }
 
     // MARK: Replay. AppModel decides; these hand the work to sink.queue, so live and replay output can't interleave.
 
     func beginReplay(_ footage: ReplayEngine.Footage, mode: CameraMode) {
+        flagLock.lock(); let mir = _mirror, qual = _quality; flagLock.unlock()
+        nonisolated(unsafe) let clips = footage
         sink.queue.async { [self] in
             startFade()
-            replay.startPlayback(footage, mode: mode)
+            replay.startPlayback(clips, mode: mode, mirror: mir, quality: qual)
         }
     }
 
@@ -147,6 +224,22 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         sessionQueue.async { [self] in updateCamera() }
     }
 
+    func setMirror(_ enabled: Bool) {
+        flagLock.lock(); _mirror = enabled; flagLock.unlock()
+        sink.queue.async { [self] in
+            replay.updatePlaybackSettings(mirror: enabled, quality: segmentationQuality)
+        }
+    }
+
+    func setSegmentationQuality(_ quality: SegmentationQuality) {
+        flagLock.lock(); _quality = quality; flagLock.unlock()
+        sink.queue.async { [self] in
+            request.qualityLevel = quality.vnQualityLevel
+            sequenceHandler = VNSequenceRequestHandler()
+            replay.updatePlaybackSettings(mirror: mirror, quality: quality)
+        }
+    }
+
     /// The Record sheet's demand, which doesn't need the sink.
     func setCameraWanted(_ wanted: Bool, device: AVCaptureDevice?) {
         sessionQueue.async { [self] in
@@ -172,7 +265,8 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private func updateCamera() {
         dispatchPrecondition(condition: .onQueue(sessionQueue))
         flagLock.lock(); let sending = _sending, mode = _mode; flagLock.unlock()
-        if (sending && mode.needsCamera) || cameraWanted {
+        let needForOutput = (sending || previewWanted) && mode.needsCamera
+        if needForOutput || cameraWanted {
             if !session.isRunning, let device { runSession(on: device) }
         } else {
             stopSession()
@@ -195,7 +289,14 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             return  // no frames; AppModel's stall check retries
         }
         let output = AVCaptureVideoDataOutput()
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        // Prefer native YUV bi-planar to avoid redundant YUV→BGRA→YUV conversion across capture, Vision, CI, and VideoToolbox.
+        let preferredFormats: [OSType] = [
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelFormatType_32BGRA,
+        ]
+        let chosen = preferredFormats.first { output.availableVideoPixelFormatTypes.contains($0) } ?? kCVPixelFormatType_32BGRA
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: chosen]
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: sink.queue)
         if session.canAddOutput(output) {
@@ -204,7 +305,10 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             log.error("camera output could not be added")  // no frames; AppModel's stall check retries
         }
         session.commitConfiguration()
-        activeDevice = device
+        flagLock.lock()
+        _activeDeviceID = device.uniqueID
+        _activeDeviceName = device.localizedName
+        flagLock.unlock()
         sink.queue.async { [self] in lastMask = nil }
         session.startRunning()
         log.info("capture started on \(device.localizedName, privacy: .public)")
@@ -214,14 +318,20 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         dispatchPrecondition(condition: .onQueue(sessionQueue))
         guard session.isRunning else { return }
         session.stopRunning()
-        activeDevice = nil
+        flagLock.lock()
+        _activeDeviceID = nil
+        _activeDeviceName = nil
+        _stats.fps = 0
+        _stats.sourceWidth = 0
+        _stats.sourceHeight = 0
+        flagLock.unlock()
         log.info("capture stopped")
     }
 
     // MARK: Frames (on sink.queue)
 
-    private func startFiller() {
-        filler?.cancel()
+    private func ensureFillerRunning() {
+        guard filler == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: sink.queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(33))
         timer.setEventHandler { [weak self] in self?.tick() }
@@ -229,44 +339,103 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         filler = timer
     }
 
+    private func stopFillerIfUnused() {
+        flagLock.lock(); let active = _sending || _previewing; flagLock.unlock()
+        guard !active else { return }
+        filler?.cancel()
+        filler = nil
+    }
+
     /// The only thing that sends during replay: replay comes before the filler's freshness check,
     /// so a healthy webcam can't silence the output and a stalled one can't let the background through.
     private func tick() {
+        flagLock.lock(); let sending = _sending, previewing = _previewing; flagLock.unlock()
+        guard sending || previewing else { return }
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         if let next = replay.nextImage(at: now.seconds) {
             if next.crossedSeam { startFade() }
-            send(next.image, at: now, duration: CMTime(value: 1, timescale: 30))
+            emit(next.image, at: now, duration: CMTime(value: 1, timescale: 30), toSink: sending, toPreview: previewing)
             return
         }
-        fillIfNeeded()
+        fillIfNeeded(toSink: sending, toPreview: previewing)
     }
 
-    private func fillIfNeeded() {
+    private func fillIfNeeded(toSink: Bool, toPreview: Bool) {
         let now = Date()
         if mode.needsCamera, let last = lastFrameAt, now.timeIntervalSince(last) < Self.fillerAfter { return }
-        send(compositor.backgroundFrame(), at: CMClockGetTime(CMClockGetHostTimeClock()),
-             duration: CMTime(value: 1, timescale: 30))
+        let pts = CMClockGetTime(CMClockGetHostTimeClock())
+        let duration = CMTime(value: 1, timescale: 30)
+        // Fast path: when there is no active dissolve fade, reuse the cached rendered static background buffer (zero GPU render).
+        if fade == nil, let cached = cachedStaticBackground {
+            lastOutput = cached
+            deliver(cached, at: pts, duration: duration, toSink: toSink, toPreview: toPreview)
+            return
+        }
+        let bg = compositor.backgroundFrame()
+        let rendered = emit(bg, at: pts, duration: duration, toSink: toSink, toPreview: toPreview)
+        if fade == nil, let rendered {
+            cachedStaticBackground = rendered
+        }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        flagLock.lock(); _lastFrameAt = Date(); let sending = _sending, mode = _mode; flagLock.unlock()
+        let now = Date()
+        flagLock.lock()
+        _lastFrameAt = now
+        let sending = _sending, previewing = _previewing, mode = _mode, mir = _mirror
+        flagLock.unlock()
+
         replay.cameraFrame(pixels, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
-        guard sending, mode.needsCamera, !replay.isPlaying else { return }
+        guard (sending || previewing), mode.needsCamera, !replay.isPlaying else { return }
+
         let camera = CIImage(cvPixelBuffer: pixels)
         let image: CIImage
-        if mode == .plainCamera {
-            image = compositor.plain(camera: camera)
-        } else {
-            do {
-                try sequenceHandler.perform([request], on: pixels)
-                if let m = request.results?.first?.pixelBuffer { lastMask = CIImage(cvPixelBuffer: m) }
-            } catch {
-                log.debug("segmentation failed: \(error.localizedDescription, privacy: .public)")
-            }
-            image = compositor.composite(camera: camera, mask: lastMask)  // nil mask → background, never raw camera
+        switch mode {
+        case .plainCamera:
+            image = compositor.plain(camera: camera, mirror: mir)
+        case .blurredBackground:
+            segment(pixels)
+            image = compositor.blurred(camera: camera, mask: lastMask, mirror: mir)
+        case .overBackground:
+            segment(pixels)
+            image = compositor.composite(camera: camera, mask: lastMask, mirror: mir)  // nil mask → background, never raw camera
+        case .backgroundOnly:
+            return
         }
-        send(image, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), duration: CMSampleBufferGetDuration(sampleBuffer))
+        recordTelemetry(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
+        emit(image, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+             duration: CMSampleBufferGetDuration(sampleBuffer), toSink: sending, toPreview: previewing)
+    }
+
+    private func segment(_ pixels: CVPixelBuffer) {
+        let start = CFAbsoluteTimeGetCurrent()
+        do {
+            try sequenceHandler.perform([request], on: pixels)
+            if let m = request.results?.first?.pixelBuffer { lastMask = CIImage(cvPixelBuffer: m) }
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+            emaSegMs = emaSegMs == 0 ? elapsedMs : (emaSegMs * 0.85 + elapsedMs * 0.15)
+        } catch {
+            log.debug("segmentation failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func recordTelemetry(width: Int, height: Int) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if fpsWindowStart == 0 { fpsWindowStart = now }
+        fpsFrameCount += 1
+        let dt = now - fpsWindowStart
+        if dt >= 1.0 {
+            let fps = Double(fpsFrameCount) / dt
+            fpsWindowStart = now
+            fpsFrameCount = 0
+            flagLock.lock()
+            _stats.fps = fps
+            _stats.segmentationMs = emaSegMs
+            _stats.sourceWidth = width
+            _stats.sourceHeight = height
+            flagLock.unlock()
+        }
     }
 
     /// Holds the most recent output and dissolves from it, for the loop seam, run breaks, entering replay and going live.
@@ -286,22 +455,39 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         return compositor.blend(from: CIImage(cvPixelBuffer: fadeFrom), to: image, mix: fade.mix(at: seconds))
     }
 
-    private func send(_ image: CIImage, at pts: CMTime, duration: CMTime) {
-        guard let pool else { return }
+    @discardableResult
+    private func emit(_ image: CIImage, at pts: CMTime, duration: CMTime, toSink: Bool, toPreview: Bool) -> CVPixelBuffer? {
+        guard let pool else { return nil }
         var outPixels: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPixels)
-        guard let outPixels else { return }
+        guard let outPixels else { return nil }
         let hostNow = CMClockGetTime(CMClockGetHostTimeClock()).seconds
         compositor.render(faded(image, at: hostNow), into: outPixels)
         lastOutput = outPixels
+        deliver(outPixels, at: pts, duration: duration, toSink: toSink, toPreview: toPreview)
+        return outPixels
+    }
+
+    private func deliver(_ outPixels: CVPixelBuffer, at pts: CMTime, duration: CMTime, toSink: Bool, toPreview: Bool) {
+        if toPreview {
+            flagLock.lock(); let handler = _onPreviewBuffer; flagLock.unlock()
+            handler?(outPixels)
+        }
+        guard toSink else { return }
+        guard let format = outputFormatDescription(for: outPixels) else { return }
         var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
-        var format: CMFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: outPixels,
-                                                     formatDescriptionOut: &format)
-        guard let format else { return }
         var out: CMSampleBuffer?
         CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: outPixels,
                                                  formatDescription: format, sampleTiming: &timing, sampleBufferOut: &out)
         if let out { sink.send(out) }
+    }
+
+    private func outputFormatDescription(for pixels: CVPixelBuffer) -> CMFormatDescription? {
+        if let cached = cachedOutputFormat { return cached }
+        var format: CMFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixels,
+                                                     formatDescriptionOut: &format)
+        cachedOutputFormat = format
+        return format
     }
 }

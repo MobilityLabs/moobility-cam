@@ -4,12 +4,14 @@ import SwiftUI
 
 struct ClipsWindow: View {
     @ObservedObject var model: AppModel
+    @State private var trimmingClip: Clip?
 
     var body: some View {
-        // `clipsRevision` makes the list re-read after the app changes the folder.
         let clips = model.clips
         VStack(spacing: 0) {
             topBar
+            Divider()
+            hotKeyBar
             Divider()
             if let message = model.clipMessage ?? model.replayMessage ?? model.hotKeyProblem {
                 Text(message)
@@ -27,15 +29,24 @@ struct ClipsWindow: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(clips, id: \.file) { clip in
-                    ClipRow(model: model, clip: clip)
+                    ClipRow(model: model, clip: clip) {
+                        trimmingClip = clip
+                    }
                 }
-                .id(model.clipsRevision)
             }
         }
-        .frame(minWidth: 620, minHeight: 360)
-        .sheet(isPresented: Binding(get: { model.recordSheetOpen },
-                                    set: { if !$0 { model.closeRecordSheet() } })) {
-            RecordSheet(model: model)
+        .frame(minWidth: 640, minHeight: 380)
+        .sheet(isPresented: Binding(get: { model.recording.isOpen },
+                                    set: { if !$0 { model.recording.close() } })) {
+            RecordSheet(recording: model.recording)
+        }
+        .sheet(item: $trimmingClip) { clip in
+            ClipTrimSheet(model: model, clip: clip)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if (note.object as? NSWindow)?.title == "Clips" {
+                model.clipsController.refresh()
+            }
         }
     }
 
@@ -56,24 +67,50 @@ struct ClipsWindow: View {
                 .disabled(model.heldSeconds < ReplayConstants.minLength)
             }
             Spacer()
-            Text("Hotkey").foregroundStyle(.secondary)
-            HotKeyRecorder(combo: model.hotKeyCombo) { model.setHotKey($0) }
+            Text("Replay hotkey").foregroundStyle(.secondary)
+            HotKeyRecorder(display: model.hotKeyCombo.display) { model.setHotKey($0) }
             Text("plays \(model.replayTarget.title)")
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
+
+    private var hotKeyBar: some View {
+        HStack(spacing: 10) {
+            Text("Background-only hotkey").font(.callout).foregroundStyle(.secondary)
+            HotKeyRecorder(display: model.backgroundHotKeyCombo?.display ?? "Not set") {
+                model.setBackgroundHotKey($0)
+            }
+            if model.backgroundHotKeyCombo != nil {
+                Button("Clear") { model.setBackgroundHotKey(nil) }
+                    .buttonStyle(.link)
+                    .font(.callout)
+            }
+            Spacer()
+            Button("Show folder") { NSWorkspace.shared.open(model.clipsController.store.folder) }
+                .buttonStyle(.link)
+                .font(.callout)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+}
+
+extension Clip: @retroactive Identifiable {
+    public var id: String { file }
 }
 
 private struct ClipRow: View {
     @ObservedObject var model: AppModel
     let clip: Clip
+    let onTrim: () -> Void
 
     @State private var editing = false
     @State private var draft = ""
     @State private var problem: String?
-    @State private var thumbnail: NSImage?
+    @State private var thumbnail: CGImage?
     @State private var duration: Double?
     @FocusState private var nameFocused: Bool
 
@@ -84,7 +121,7 @@ private struct ClipRow: View {
         HStack(spacing: 12) {
             Group {
                 if let thumbnail {
-                    Image(nsImage: thumbnail).resizable().aspectRatio(contentMode: .fill)
+                    Image(decorative: thumbnail, scale: 1).resizable().aspectRatio(contentMode: .fill)
                 } else {
                     Color.secondary.opacity(0.15)
                 }
@@ -115,6 +152,7 @@ private struct ClipRow: View {
                 }
             }
             Spacer()
+            Button("Trim…", action: onTrim)
             Button(isPlaying ? "Stop" : "Play") {
                 if isPlaying { model.goLive() } else { model.playOnly(target) }
             }
@@ -123,11 +161,16 @@ private struct ClipRow: View {
         }
         .padding(.vertical, 3)
         .contextMenu {
+            Button("Trim…", action: onTrim)
             Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.clipURL(clip)]) }
             Divider()
             Button("Delete") { model.deleteClip(clip) }
         }
-        .task(id: clip.file) { await loadDetails() }
+        .task(id: model.clipsController.cacheKey(for: clip)) {
+            let details = await model.clipsController.details(for: clip)
+            duration = details.duration
+            thumbnail = details.thumbnail
+        }
     }
 
     private func commitRename() {
@@ -138,29 +181,18 @@ private struct ClipRow: View {
             editing = false
         }
     }
-
-    private func loadDetails() async {
-        let asset = AVURLAsset(url: model.clipURL(clip))
-        duration = (try? await asset.load(.duration))?.seconds
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 320, height: 180)
-        if let image = try? await generator.image(at: .zero).image {
-            thumbnail = NSImage(cgImage: image, size: .zero)
-        }
-    }
 }
 
 /// Click, then press the new shortcut. Esc cancels. It must include ⌘, ⌃ or ⌥.
-private struct HotKeyRecorder: View {
-    let combo: HotKeyCombo
+struct HotKeyRecorder: View {
+    let display: String
     let onChange: (HotKeyCombo) -> Void
 
     @State private var listening = false
     @State private var monitor: Any?
 
     var body: some View {
-        Button(listening ? "Press keys…" : combo.display) {
+        Button(listening ? "Press keys…" : display) {
             if listening { stop() } else { start() }
         }
         .onDisappear(perform: stop)

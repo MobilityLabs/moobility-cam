@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+@preconcurrency import CoreMedia
 import CoreImage
 import MoobilityCore
 import os
@@ -19,6 +20,10 @@ final class ReplayEngine: @unchecked Sendable {
     private var recent = RecentVideo<CMSampleBuffer>()  // lock
     private var holds = false                           // lock
     private var recordingActive = false                 // lock
+    private var _usesHEVC = false                       // lock
+    private var _onPlaybackFailed: (@Sendable () -> Void)?     // lock
+    private var _onRecordingMustStop: (@Sendable () -> Void)?  // lock
+
     // A stalled disk blocks the writer. It gets its own queue so that can't hold `lock`, which the main actor takes.
     private let recordQueue = DispatchQueue(label: "com.mobilitylabs.MoobilityCam.record")
     private var recordingURL: URL?                      // recordQueue
@@ -36,9 +41,16 @@ final class ReplayEngine: @unchecked Sendable {
     private var player: Player?
 
     /// Called on the sink queue when a whole pass of the footage decoded nothing.
-    var onPlaybackFailed: (@Sendable () -> Void)?
+    var onPlaybackFailed: (@Sendable () -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onPlaybackFailed }
+        set { lock.lock(); _onPlaybackFailed = newValue; lock.unlock() }
+    }
+
     /// Called on the recording queue when a recording has to stop: its limit, or a write error.
-    var onRecordingMustStop: (@Sendable () -> Void)?
+    var onRecordingMustStop: (@Sendable () -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onRecordingMustStop }
+        set { lock.lock(); _onRecordingMustStop = newValue; lock.unlock() }
+    }
 
     init(compositor: Compositor) {
         self.compositor = compositor
@@ -55,6 +67,16 @@ final class ReplayEngine: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }; return recent.totalDuration
     }
 
+    /// Any thread.
+    var heldBytes: Int {
+        lock.lock(); defer { lock.unlock() }; return recent.totalBytes
+    }
+
+    /// Any thread.
+    var usesHEVC: Bool {
+        lock.lock(); defer { lock.unlock() }; return _usesHEVC
+    }
+
     /// Sink queue only. The one replay flag the pipeline reads.
     var isPlaying: Bool { player != nil }
 
@@ -66,6 +88,7 @@ final class ReplayEngine: @unchecked Sendable {
         defer { heldLastFrame = wanted }
         guard wanted || recording else {
             nextFrameBreaks = true
+            releaseEncoderIfIdle()
             return
         }
         let size = (width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
@@ -80,7 +103,10 @@ final class ReplayEngine: @unchecked Sendable {
         recordingNeedsKeyframe = false
 
         do {
-            try encoderForUse().encode(pixels, at: time, forceKeyframe: forceKeyframe, startsRun: isBreak)
+            let enc = encoderForUse()
+            try enc.encode(pixels, at: time, forceKeyframe: forceKeyframe, startsRun: isBreak)
+            let hevc = enc.usesHEVC
+            lock.lock(); _usesHEVC = hevc; lock.unlock()
         } catch {
             log.error("encoder failed: \(error.localizedDescription, privacy: .public)")
             encoder?.invalidate()
@@ -89,10 +115,27 @@ final class ReplayEngine: @unchecked Sendable {
         }
     }
 
+    /// Releases hardware encoder resources when neither recent video nor recording needs it.
+    func releaseEncoderIfIdle() {
+        lock.lock(); let active = holds || recordingActive; lock.unlock()
+        guard !active, let encoder else { return }
+        encoder.invalidate()
+        self.encoder = nil
+        lastSize = nil
+    }
+
     /// A frame still in the encoder can't start the store unless it's a keyframe.
     func wipe() {
-        lock.lock(); recent.removeAll(); lock.unlock()
+        lock.lock()
+        recent.removeAll()
+        let shouldRelease = !holds && !recordingActive
+        lock.unlock()
         nextFrameBreaks = true
+        if shouldRelease, let encoder {
+            encoder.invalidate()
+            self.encoder = nil
+            lastSize = nil
+        }
     }
 
     /// Stops nothing: encoding carries on after the drain.
@@ -115,13 +158,14 @@ final class ReplayEngine: @unchecked Sendable {
     private func encoded(_ sample: CMSampleBuffer, isKeyframe: Bool, startsRun: Bool) {
         lock.lock(); defer { lock.unlock() }
         if recordingActive {
-            recordQueue.async { [self] in record(sample, isKeyframe: isKeyframe) }
+            nonisolated(unsafe) let encodedSample = sample
+            recordQueue.async { [self] in record(encodedSample, isKeyframe: isKeyframe) }
         }
         guard holds else { return }
         // A wipe can land between a frame's submission and its delivery. The store must start on a keyframe.
-        if recent.frames.isEmpty, !isKeyframe { return }
+        if recent.isEmpty, !isKeyframe { return }
         recent.append(sample, captureTime: CMSampleBufferGetPresentationTimeStamp(sample).seconds,
-                      isKeyframe: isKeyframe, startsRun: startsRun || recent.frames.isEmpty,
+                      isKeyframe: isKeyframe, startsRun: startsRun || recent.isEmpty,
                       byteCount: CMSampleBufferGetTotalSampleSize(sample))
     }
 
@@ -143,6 +187,7 @@ final class ReplayEngine: @unchecked Sendable {
     func finishRecording(completion: @escaping @Sendable (Result<Double, Error>) -> Void) {
         encoder?.drain()  // anything delivered is on recordQueue ahead of the block below
         lock.lock(); recordingActive = false; lock.unlock()
+        releaseEncoderIfIdle()
         recordQueue.async { [self] in
             let writer = self.writer
             let first = firstRecordedTime, last = lastRecordedTime
@@ -189,11 +234,16 @@ final class ReplayEngine: @unchecked Sendable {
     // MARK: Playback
 
     /// Pauses encoding and drains it first, so nothing grows the store during replay. Replaces any current playback.
-    func startPlayback(_ footage: Footage, mode: CameraMode) {
+    func startPlayback(_ footage: Footage, mode: CameraMode, mirror: Bool, quality: SegmentationQuality) {
         encoder?.drain()
         nextFrameBreaks = true
-        player = Player(footage: footage, mode: mode, compositor: compositor)
+        player = Player(footage: footage, mode: mode, mirror: mirror, quality: quality, compositor: compositor)
         if player == nil { onPlaybackFailed?() }
+    }
+
+    func updatePlaybackSettings(mirror: Bool, quality: SegmentationQuality) {
+        player?.mirror = mirror
+        player?.setQuality(quality)
     }
 
     func stopPlayback() {
@@ -221,6 +271,7 @@ private final class Player {
     private var cursor: ReplayCursor
     private var clock = ReplayClock()
     private var decoder: FrameDecoder
+    var mirror: Bool
 
     private let request: VNGeneratePersonSegmentationRequest = {
         let r = VNGeneratePersonSegmentationRequest()
@@ -235,16 +286,22 @@ private final class Player {
     private var awaitingKeyframe = false
     private var decodedThisPass = false
 
-    init?(footage: ReplayEngine.Footage, mode: CameraMode, compositor: Compositor) {
+    init?(footage: ReplayEngine.Footage, mode: CameraMode, mirror: Bool, quality: SegmentationQuality, compositor: Compositor) {
         guard let first = footage.first, let format = CMSampleBufferGetFormatDescription(first.payload),
               let decoder = try? FrameDecoder(format: format) else { return nil }
         self.footage = footage
         self.mode = mode
+        self.mirror = mirror
         self.compositor = compositor
         self.decoder = decoder
+        self.request.qualityLevel = quality.vnQualityLevel
         cursor = ReplayCursor(durations: footage.map(\.duration),
                               runStarts: Set(footage.indices.filter { footage[$0].startsRun }),
                               keyframes: Set(footage.indices.filter { footage[$0].isKeyframe }))
+    }
+
+    func setQuality(_ quality: SegmentationQuality) {
+        request.qualityLevel = quality.vnQualityLevel
     }
 
     /// Nil when a whole pass decoded nothing.
@@ -266,8 +323,15 @@ private final class Player {
         }
 
         guard let camera else { return (compositor.backgroundFrame(), step.crossedSeam) }  // never raw before a mask
-        let image = mode == .plainCamera ? compositor.plain(camera: camera)
-                                         : compositor.composite(camera: camera, mask: mask)
+        let image: CIImage
+        switch mode {
+        case .plainCamera:
+            image = compositor.plain(camera: camera, mirror: mirror)
+        case .blurredBackground:
+            image = compositor.blurred(camera: camera, mask: mask, mirror: mirror)
+        case .overBackground, .backgroundOnly:
+            image = compositor.composite(camera: camera, mask: mask, mirror: mirror)
+        }
         return (image, step.crossedSeam)
     }
 
@@ -304,6 +368,16 @@ private final class Player {
             if let m = request.results?.first?.pixelBuffer { mask = CIImage(cvPixelBuffer: m) }
         } catch {
             // Keeps the last mask; with none yet, the compositor sends the background alone.
+        }
+    }
+}
+
+extension SegmentationQuality {
+    var vnQualityLevel: VNGeneratePersonSegmentationRequest.QualityLevel {
+        switch self {
+        case .fast: .fast
+        case .balanced: .balanced
+        case .accurate: .accurate
         }
     }
 }

@@ -4,7 +4,6 @@ import SwiftUI
 /// The first-run steps, each with live status and one action. Reopened from the menu's Setup… item.
 struct SetupWindow: View {
     @ObservedObject var model: AppModel
-    private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private static let cameraSettings = "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
     private static let extensionSettings = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
@@ -40,7 +39,12 @@ struct SetupWindow: View {
         }
         .padding(20)
         .frame(width: 520)
-        .onReceive(tick) { _ in model.refreshCameraAccess() }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                model.refreshCameraAccess()
+            }
+        }
     }
 
     private var extensionDetail: String {

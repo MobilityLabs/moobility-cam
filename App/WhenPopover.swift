@@ -5,10 +5,11 @@ import SwiftUI
 struct WhenPopover: View {
     let photoTitle: String
     let southern: Bool
+    let today: CivilDay
     let onPick: (TimingRule) -> Void
 
     private enum Section { case holiday, season }
-    private enum SheetKind: Int, Identifiable { case yearly, weekly, allHolidays; var id: Int { rawValue } }
+    private enum SheetKind: Int, Identifiable { case once, yearly, weekly, allHolidays; var id: Int { rawValue } }
     @State private var open: Section? = .holiday
     @State private var leadDays = 0
     @State private var sheet: SheetKind?
@@ -39,6 +40,7 @@ struct WhenPopover: View {
                     subrow(season.title, detail: "") { onPick(.yearly(start: dates.start, end: dates.end)) }
                 }
             }
+            row("Specific dates (once)…") { sheet = .once }
             row("Every year on these dates…") { sheet = .yearly }
             row("Every week on these days…") { sheet = .weekly }
             row("Every day (when nothing else is scheduled)") { onPick(.everyDay) }
@@ -47,6 +49,8 @@ struct WhenPopover: View {
         .frame(width: 300)
         .sheet(item: $sheet) { kind in
             switch kind {
+            case .once:
+                RuleEditorSheet(initial: .once(start: today, end: today), onSave: onPick, onRemove: nil)
             case .yearly:
                 RuleEditorSheet(initial: .yearly(start: MonthDay(month: today.month, day: today.day),
                                                  end: MonthDay(month: today.month, day: today.day)),
@@ -54,7 +58,7 @@ struct WhenPopover: View {
             case .weekly:
                 RuleEditorSheet(initial: .weekly(days: [today.weekday], window: .allDay), onSave: onPick, onRemove: nil)
             case .allHolidays:
-                AllHolidaysSheet { id in pick(holiday: id) }
+                AllHolidaysSheet(today: today) { id in pick(holiday: id) }
             }
         }
     }
@@ -94,6 +98,7 @@ struct WhenPopover: View {
 }
 
 private struct AllHolidaysSheet: View {
+    let today: CivilDay
     let onPick: (HolidayID) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
@@ -140,6 +145,8 @@ struct RuleEditorSheet: View {
     let onRemove: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
 
+    @State private var onceStart = RuleEditorSheet.utcDate(for: CivilDay(Date(), timeZone: .current))
+    @State private var onceEnd = RuleEditorSheet.utcDate(for: CivilDay(Date(), timeZone: .current))
     @State private var startMonth = 1
     @State private var startDay = 1
     @State private var endMonth = 1
@@ -150,6 +157,12 @@ struct RuleEditorSheet: View {
     @State private var endTime = RuleEditorSheet.clock(minute: 1020)
     @State private var leadDays = 0
 
+    private static let utcTimeZone = TimeZone(secondsFromGMT: 0)!
+    private static let utcGregorian: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = utcTimeZone
+        return cal
+    }()
     private static let months = Calendar(identifier: .gregorian).shortMonthSymbols
     private static let dayLetters: [(Int, String)] = [(1, "S"), (2, "M"), (3, "T"), (4, "W"), (5, "T"), (6, "F"), (7, "S")]
     private static let monthLengths = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
@@ -182,6 +195,7 @@ struct RuleEditorSheet: View {
 
     private var heading: String {
         switch initial {
+        case .once: "Specific dates (once)"
         case .yearly: "Every year on these dates"
         case .weekly: "Every week on these days"
         case let .holiday(id, _): Holidays.all.first { $0.id == id }?.name ?? "Holiday"
@@ -191,6 +205,16 @@ struct RuleEditorSheet: View {
 
     @ViewBuilder private var editor: some View {
         switch initial {
+        case .once:
+            DatePicker("From", selection: $onceStart, displayedComponents: .date)
+                .environment(\.calendar, Self.utcGregorian)
+                .environment(\.timeZone, Self.utcTimeZone)
+                .onChange(of: onceStart) { _, newStart in
+                    if onceEnd < newStart { onceEnd = newStart }
+                }
+            DatePicker("To", selection: $onceEnd, in: onceStart..., displayedComponents: .date)
+                .environment(\.calendar, Self.utcGregorian)
+                .environment(\.timeZone, Self.utcTimeZone)
         case .yearly:
             dateRow("From", month: $startMonth, day: $startDay)
             dateRow("To", month: $endMonth, day: $endDay)
@@ -207,7 +231,11 @@ struct RuleEditorSheet: View {
             if !allDay {
                 HStack {
                     DatePicker("From", selection: $startTime, displayedComponents: .hourAndMinute)
+                        .environment(\.calendar, Self.utcGregorian)
+                        .environment(\.timeZone, Self.utcTimeZone)
                     DatePicker("To", selection: $endTime, displayedComponents: .hourAndMinute)
+                        .environment(\.calendar, Self.utcGregorian)
+                        .environment(\.timeZone, Self.utcTimeZone)
                 }
             }
         case .holiday:
@@ -235,13 +263,21 @@ struct RuleEditorSheet: View {
     }
 
     private var isValid: Bool {
-        guard case .weekly = initial else { return true }
-        if days.isEmpty { return false }
-        return allDay || Self.minute(of: startTime) != Self.minute(of: endTime)
+        switch initial {
+        case .once:
+            return Self.civilDay(from: onceStart) <= Self.civilDay(from: onceEnd)
+        case .weekly:
+            if days.isEmpty { return false }
+            return allDay || Self.minute(of: startTime) != Self.minute(of: endTime)
+        default:
+            return true
+        }
     }
 
     private var edited: TimingRule {
         switch initial {
+        case .once:
+            .once(start: Self.civilDay(from: onceStart), end: Self.civilDay(from: onceEnd))
         case .yearly:
             .yearly(start: MonthDay(month: startMonth, day: startDay), end: MonthDay(month: endMonth, day: endDay))
         case .weekly:
@@ -255,12 +291,18 @@ struct RuleEditorSheet: View {
 
     private func load() {
         switch initial {
+        case let .once(start, end):
+            onceStart = Self.utcDate(for: start)
+            onceEnd = Self.utcDate(for: end)
         case let .yearly(start, end):
             startMonth = start.month; startDay = start.day
             endMonth = end.month; endDay = end.day
         case let .weekly(selected, window):
             days = selected
-            if case let .timed(start, end) = window {
+            switch window {
+            case .allDay:
+                allDay = true
+            case let .timed(start, end):
                 allDay = false
                 startTime = Self.clock(minute: start)
                 endTime = Self.clock(minute: end)
@@ -272,12 +314,21 @@ struct RuleEditorSheet: View {
         }
     }
 
+    private static func utcDate(for day: CivilDay) -> Date {
+        day.noonUTC
+    }
+
+    private static func civilDay(from date: Date) -> CivilDay {
+        CivilDay(date, timeZone: utcTimeZone)
+    }
+
+    /// Fixed non-DST UTC reference date so hour/minute pickers are never shifted by DST or non-Gregorian calendars.
     private static func clock(minute: Int) -> Date {
-        Calendar.current.date(bySettingHour: minute / 60, minute: minute % 60, second: 0, of: Date()) ?? Date()
+        utcGregorian.date(from: DateComponents(year: 2024, month: 1, day: 15, hour: minute / 60, minute: minute % 60)) ?? Date()
     }
 
     private static func minute(of date: Date) -> Int {
-        let c = Calendar.current.dateComponents([.hour, .minute], from: date)
+        let c = utcGregorian.dateComponents([.hour, .minute], from: date)
         return (c.hour ?? 0) * 60 + (c.minute ?? 0)
     }
 }

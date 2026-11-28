@@ -261,4 +261,21 @@ private let encoderAvailable: Bool = {
             #expect(error == .unreadable || error == .noVideo)
         }
     }
+
+    @Test func trimLosslesslyCutsAtKeyframeBoundary() async throws {
+        let source = tempMovie()
+        let trimmed = tempMovie()
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            try? FileManager.default.removeItem(at: trimmed)
+        }
+        try await ClipFile.write(timed(try encode(180)), to: source)  // 6 seconds
+        let duration = try await ClipFile.trim(from: source, to: trimmed, startSeconds: 1.2, endSeconds: 4.5)
+        #expect(duration >= 3.0)
+        #expect(duration <= 4.6)
+        let back = try await ClipFile.read(from: trimmed)
+        #expect(back.first?.isKeyframe == true)
+        #expect(back.count < 180)
+        #expect(back.count >= 90)
+    }
 }
