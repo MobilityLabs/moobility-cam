@@ -59,6 +59,7 @@ struct MenuContent: View {
             Button(checked(model.mode == mode, mode.title)) { model.mode = mode }
         }
         Toggle("Mirror camera", isOn: $model.mirrorCamera)
+        Toggle("Keep held objects", isOn: $model.keepHeldObjects)
 
         Menu("Cutout quality") {
             ForEach(SegmentationQuality.allCases, id: \.self) { quality in

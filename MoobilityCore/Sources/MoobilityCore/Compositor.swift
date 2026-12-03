@@ -9,13 +9,13 @@ public final class Compositor: @unchecked Sendable {
     // Guided upsampling: how far it looks, and how different in brightness two pixels can be and still count as one surface.
     static let maskSpatialSigma: Double = 3
     static let maskLumaSigma: Double = 0.15
-    // Mask values at or below `maskFloor` become background, at or above `maskCeiling` person. The floor sits high to pull
-    // the edge in from the room behind the person.
-    static let maskFloor: Double = 0.35
-    static let maskCeiling: Double = 0.85
+    // Mask values at or below `maskFloor` become background, at or above `maskCeiling` person.
+    // Slightly gentler ramp now that MaskStabilizer removes temporal jitter before upsampling.
+    static let maskFloor: Double = 0.28
+    static let maskCeiling: Double = 0.82
     public static let defaultBlurRadius: Double = 16
 
-    private let context: CIContext
+    public let context: CIContext
     private let lock = NSLock()
     private var background: CIImage?
     private let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -115,7 +115,7 @@ public final class Compositor: @unchecked Sendable {
         return (cam, softMask)
     }
 
-    private static func cropMaskToMatchAspectFill(_ mask: CIImage, cameraExtent ce: CGRect, targetSize size: CGSize) -> CIImage {
+    static func cropMaskToMatchAspectFill(_ mask: CIImage, cameraExtent ce: CGRect, targetSize size: CGSize) -> CIImage {
         let me = mask.extent
         guard ce.width > 0, ce.height > 0, me.width > 0, me.height > 0 else {
             return aspectFill(mask, to: size)

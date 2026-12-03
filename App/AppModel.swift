@@ -72,6 +72,12 @@ struct DiagnosticsSnapshot: Sendable {
             pipeline.setSegmentationQuality(segmentationQuality)
         }
     }
+    @Published var keepHeldObjects: Bool = UserDefaults.standard.object(forKey: "keepHeldObjects") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(keepHeldObjects, forKey: "keepHeldObjects")
+            pipeline.setKeepHeldObjects(keepHeldObjects)
+        }
+    }
     @Published var showReplayHUD: Bool = UserDefaults.standard.object(forKey: "showReplayHUD") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(showReplayHUD, forKey: "showReplayHUD")
@@ -220,6 +226,7 @@ struct DiagnosticsSnapshot: Sendable {
         pipeline.setMode(mode)
         pipeline.setMirror(mirrorCamera)
         pipeline.setSegmentationQuality(segmentationQuality)
+        pipeline.setKeepHeldObjects(keepHeldObjects)
 
         replayHUD.onGoLive = { [weak self] in self?.goLive() }
 
@@ -265,6 +272,10 @@ struct DiagnosticsSnapshot: Sendable {
         previewOpen = open
         pipeline.setPreviewHandler(open ? onFrame : nil)
         pipeline.setPreviewWanted(open, device: open ? currentSource() : nil)
+    }
+
+    func resetRoomMemory() {
+        pipeline.resetRoomMemory()
     }
 
     func diagnosticsSnapshot() -> DiagnosticsSnapshot {

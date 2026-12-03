@@ -72,6 +72,16 @@ struct SettingsWindow: View {
 
                     Toggle("Mirror camera", isOn: $model.mirrorCamera)
 
+                    Toggle("Keep held objects", isOn: $model.keepHeldObjects)
+
+                    if model.keepHeldObjects {
+                        HStack {
+                            Text("Room memory")
+                            Spacer()
+                            Button("Re-learn empty room") { model.resetRoomMemory() }
+                        }
+                    }
+
                     HStack {
                         Text("Live preview")
                         Spacer()

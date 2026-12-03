@@ -48,7 +48,12 @@ struct PreviewWindow: View {
                 .frame(width: 210)
 
                 Toggle("Mirror", isOn: $model.mirrorCamera)
+                Toggle("Held objects", isOn: $model.keepHeldObjects)
                 Spacer()
+                if model.keepHeldObjects {
+                    Button("Re-learn room") { model.resetRoomMemory() }
+                        .controlSize(.small)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)

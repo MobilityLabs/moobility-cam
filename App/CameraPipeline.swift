@@ -36,6 +36,7 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         return r
     }()
     private var sequenceHandler = VNSequenceRequestHandler()
+    private let maskStabilizer = MaskStabilizer()            // sink.queue
     private var lastMask: CIImage?
     private var pool: CVPixelBufferPool?
     private var cachedOutputFormat: CMFormatDescription?     // sink.queue
@@ -53,6 +54,7 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private var _mode: CameraMode = .overBackground
     private var _mirror = false
     private var _quality: SegmentationQuality = .balanced
+    private var _keepHeldObjects = true
     private var _lastFrameAt: Date?
     private var _sending = false
     private var _previewing = false
@@ -71,6 +73,10 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
 
     var segmentationQuality: SegmentationQuality {
         flagLock.lock(); defer { flagLock.unlock() }; return _quality
+    }
+
+    var keepHeldObjects: Bool {
+        flagLock.lock(); defer { flagLock.unlock() }; return _keepHeldObjects
     }
 
     /// Thread-safe active camera unique ID (replaces unsynchronized `activeDevice`).
@@ -185,11 +191,11 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     // MARK: Replay. AppModel decides; these hand the work to sink.queue, so live and replay output can't interleave.
 
     func beginReplay(_ footage: ReplayEngine.Footage, mode: CameraMode) {
-        flagLock.lock(); let mir = _mirror, qual = _quality; flagLock.unlock()
+        flagLock.lock(); let mir = _mirror, qual = _quality, held = _keepHeldObjects; flagLock.unlock()
         nonisolated(unsafe) let clips = footage
         sink.queue.async { [self] in
             startFade()
-            replay.startPlayback(clips, mode: mode, mirror: mir, quality: qual)
+            replay.startPlayback(clips, mode: mode, mirror: mir, quality: qual, keepHeldObjects: held)
         }
     }
 
@@ -198,6 +204,7 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             replay.stopPlayback()
             if fades { startFade() }
             sequenceHandler = VNSequenceRequestHandler()
+            maskStabilizer.reset()
             lastMask = nil
         }
     }
@@ -227,7 +234,7 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     func setMirror(_ enabled: Bool) {
         flagLock.lock(); _mirror = enabled; flagLock.unlock()
         sink.queue.async { [self] in
-            replay.updatePlaybackSettings(mirror: enabled, quality: segmentationQuality)
+            replay.updatePlaybackSettings(mirror: enabled, quality: segmentationQuality, keepHeldObjects: keepHeldObjects)
         }
     }
 
@@ -236,7 +243,22 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         sink.queue.async { [self] in
             request.qualityLevel = quality.vnQualityLevel
             sequenceHandler = VNSequenceRequestHandler()
-            replay.updatePlaybackSettings(mirror: mirror, quality: quality)
+            maskStabilizer.reset()
+            replay.updatePlaybackSettings(mirror: mirror, quality: quality, keepHeldObjects: keepHeldObjects)
+        }
+    }
+
+    func setKeepHeldObjects(_ enabled: Bool) {
+        flagLock.lock(); _keepHeldObjects = enabled; flagLock.unlock()
+        sink.queue.async { [self] in
+            maskStabilizer.resetRoomPlate()
+            replay.updatePlaybackSettings(mirror: mirror, quality: segmentationQuality, keepHeldObjects: enabled)
+        }
+    }
+
+    func resetRoomMemory() {
+        sink.queue.async { [self] in
+            maskStabilizer.resetRoomPlate()
         }
     }
 
@@ -309,7 +331,10 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         _activeDeviceID = device.uniqueID
         _activeDeviceName = device.localizedName
         flagLock.unlock()
-        sink.queue.async { [self] in lastMask = nil }
+        sink.queue.async { [self] in
+            lastMask = nil
+            maskStabilizer.reset()
+        }
         session.startRunning()
         log.info("capture started on \(device.localizedName, privacy: .public)")
     }
@@ -383,7 +408,7 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let now = Date()
         flagLock.lock()
         _lastFrameAt = now
-        let sending = _sending, previewing = _previewing, mode = _mode, mir = _mirror
+        let sending = _sending, previewing = _previewing, mode = _mode, mir = _mirror, keepHeld = _keepHeldObjects
         flagLock.unlock()
 
         replay.cameraFrame(pixels, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
@@ -395,11 +420,13 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         case .plainCamera:
             image = compositor.plain(camera: camera, mirror: mir)
         case .blurredBackground:
-            segment(pixels)
-            image = compositor.blurred(camera: camera, mask: lastMask, mirror: mir)
+            let cam = Compositor.aspectFill(camera, to: Compositor.outputSize)
+            segment(pixels, cameraExtent: camera.extent, aspectFilledCamera: cam, keepHeldObjects: keepHeld)
+            image = compositor.blurred(camera: cam, mask: lastMask, mirror: mir)
         case .overBackground:
-            segment(pixels)
-            image = compositor.composite(camera: camera, mask: lastMask, mirror: mir)  // nil mask → background, never raw camera
+            let cam = Compositor.aspectFill(camera, to: Compositor.outputSize)
+            segment(pixels, cameraExtent: camera.extent, aspectFilledCamera: cam, keepHeldObjects: keepHeld)
+            image = compositor.composite(camera: cam, mask: lastMask, mirror: mir)  // nil mask → background, never raw camera
         case .backgroundOnly:
             return
         }
@@ -408,11 +435,20 @@ final class CameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
              duration: CMSampleBufferGetDuration(sampleBuffer), toSink: sending, toPreview: previewing)
     }
 
-    private func segment(_ pixels: CVPixelBuffer) {
+    private func segment(_ pixels: CVPixelBuffer, cameraExtent: CGRect, aspectFilledCamera: CIImage, keepHeldObjects: Bool) {
         let start = CFAbsoluteTimeGetCurrent()
         do {
             try sequenceHandler.perform([request], on: pixels)
-            if let m = request.results?.first?.pixelBuffer { lastMask = CIImage(cvPixelBuffer: m) }
+            if let m = request.results?.first?.pixelBuffer {
+                let rawMask = CIImage(cvPixelBuffer: m)
+                lastMask = maskStabilizer.stabilize(
+                    rawMask: rawMask,
+                    cameraExtent: cameraExtent,
+                    aspectFilledCamera: aspectFilledCamera,
+                    context: compositor.context,
+                    keepHeldObjects: keepHeldObjects
+                )
+            }
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
             emaSegMs = emaSegMs == 0 ? elapsedMs : (emaSegMs * 0.85 + elapsedMs * 0.15)
         } catch {
