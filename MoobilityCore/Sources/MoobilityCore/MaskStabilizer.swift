@@ -34,8 +34,9 @@ public final class MaskStabilizer {
     private var plateConf: [UInt8]
     private var prevRescued: [Bool]
 
-    // Scratch buffers for BFS connectivity & hole-filling.
+    // Scratch buffers for BFS connectivity, island filtering & hole-filling.
     private var combinedMask: [Float]
+    private var componentID: [Int32]
     private var isNonRoom: [Bool]
     private var visited: [Bool]
     private var rescued: [Bool]
@@ -63,6 +64,7 @@ public final class MaskStabilizer {
         self.prevRescued = [Bool](repeating: false, count: count)
 
         self.combinedMask = [Float](repeating: 0, count: count)
+        self.componentID = [Int32](repeating: 0, count: count)
         self.isNonRoom = [Bool](repeating: false, count: count)
         self.visited = [Bool](repeating: false, count: count)
         self.rescued = [Bool](repeating: false, count: count)
@@ -166,6 +168,10 @@ public final class MaskStabilizer {
             rescued[i] = false
         }
 
+        // Remove small disconnected Vision false-positive islands (e.g., sweaters, plushies, or chair backs
+        // at the edge of frame) before room-plate rescue or hole-filling so they can't seed foreground rescue.
+        removeSmallDisconnectedIslands(count: count, w: w, h: h)
+
         if keepHeldObjects {
             runRoomPlateAndRescue(count: count, w: w, h: h)
             runInteriorHoleFill(count: count, w: w, h: h)
@@ -201,6 +207,79 @@ public final class MaskStabilizer {
             outputBytes[i] = UInt8(clamping: quantized)
         }
         hasPreviousFrame = true
+    }
+
+    /// Drops small disconnected foreground blobs from Vision's raw mask (such as a sweater, chair back,
+    /// or plushie on the edge of the room). Always keeps the largest component (the primary person) and
+    /// any secondary component covering at least 12% of the frame (a second real person sitting in frame).
+    private func removeSmallDisconnectedIslands(count: Int, w: Int, h: Int) {
+        let islandThreshold: Float = 0.20
+        let minSecondaryPixels = Int(Float(count) * 0.12)
+
+        for i in 0..<count { componentID[i] = 0 }
+
+        var nextID: Int32 = 0
+        var largestID: Int32 = 0
+        var largestSize = 0
+        var componentSizes: [Int] = [0]  // 1-indexed by componentID
+
+        for start in 0..<count where componentID[start] == 0 && combinedMask[start] >= islandThreshold {
+            nextID += 1
+            componentID[start] = nextID
+            var head = 0
+            var tail = 0
+            bfsQueue[tail] = start
+            tail += 1
+
+            while head < tail {
+                let idx = bfsQueue[head]
+                head += 1
+                let x = idx % w
+                let y = idx / w
+
+                if x > 0 {
+                    let n = idx - 1
+                    if componentID[n] == 0 && combinedMask[n] >= islandThreshold {
+                        componentID[n] = nextID; bfsQueue[tail] = n; tail += 1
+                    }
+                }
+                if x + 1 < w {
+                    let n = idx + 1
+                    if componentID[n] == 0 && combinedMask[n] >= islandThreshold {
+                        componentID[n] = nextID; bfsQueue[tail] = n; tail += 1
+                    }
+                }
+                if y > 0 {
+                    let n = idx - w
+                    if componentID[n] == 0 && combinedMask[n] >= islandThreshold {
+                        componentID[n] = nextID; bfsQueue[tail] = n; tail += 1
+                    }
+                }
+                if y + 1 < h {
+                    let n = idx + w
+                    if componentID[n] == 0 && combinedMask[n] >= islandThreshold {
+                        componentID[n] = nextID; bfsQueue[tail] = n; tail += 1
+                    }
+                }
+            }
+
+            componentSizes.append(tail)
+            if tail > largestSize {
+                largestSize = tail
+                largestID = nextID
+            }
+        }
+
+        // Fast path: 0 or 1 component total.
+        guard nextID > 1 else { return }
+
+        for i in 0..<count {
+            let id = componentID[i]
+            if id == 0 || id == largestID { continue }
+            if componentSizes[Int(id)] < minSecondaryPixels {
+                combinedMask[i] = 0
+            }
+        }
     }
 
     /// Layer 3: Learns static empty-room pixels and rescues non-room foreground objects connected to the person.

@@ -201,4 +201,33 @@ private func pixel(_ pb: CVPixelBuffer, _ x: Int, _ y: Int) -> (Int, Int, Int) {
         #expect(topPixel.0 > 220 && topPixel.2 < 30, "top half should be red person, got \(topPixel)")
         #expect(bottomPixel.2 > 220 && bottomPixel.0 < 30, "bottom half should be blue background, got \(bottomPixel)")
     }
+
+    @Test func smallDisconnectedFalsePositiveIslandsAreRemovedWhileSecondPersonStays() {
+        let w = 40, h = 24  // 960 pixels; 12% = 115 pixels
+        let stab = MaskStabilizer(width: w, height: h)
+        let cam = makeRGBA(width: w, height: h) { _, _ in (120, 120, 120) }
+
+        // Primary person on left (~240 px = 25%), plus two small false-positive islands on far right (~20 px & ~12 px).
+        let maskWithClutter = makeMask(width: w, height: h) { x, y in
+            let primary = x >= 2 && x < 17 && y < 16         // 15*16 = 240 px
+            let islandA = x >= 35 && x < 40 && y < 4         // 20 px (~2%)
+            let islandB = x >= 36 && x < 40 && y >= 7 && y < 10  // 12 px (~1.2%)
+            return (primary || islandA || islandB) ? 255 : 0
+        }
+        let cleaned = stab.processFrame(rawMask: maskWithClutter, cameraRGBA: cam, keepHeldObjects: true)
+        #expect(cleaned[8 * w + 8] == 255, "primary person must stay")
+        #expect(cleaned[2 * w + 37] == 0, "small corner false-positive island must be removed, got \(cleaned[2 * w + 37])")
+        #expect(cleaned[8 * w + 38] == 0, "small side false-positive island must be removed, got \(cleaned[8 * w + 38])")
+
+        // A genuine second large person (~140 px = 14.5% of frame) should still be preserved.
+        let stab2 = MaskStabilizer(width: w, height: h)
+        let twoPeople = makeMask(width: w, height: h) { x, y in
+            let personA = x >= 2 && x < 16 && y < 16         // 224 px
+            let personB = x >= 24 && x < 34 && y < 14        // 140 px (> 12%)
+            return (personA || personB) ? 255 : 0
+        }
+        let both = stab2.processFrame(rawMask: twoPeople, cameraRGBA: cam, keepHeldObjects: true)
+        #expect(both[8 * w + 8] == 255)
+        #expect(both[6 * w + 28] == 255, "large second person should be preserved")
+    }
 }
