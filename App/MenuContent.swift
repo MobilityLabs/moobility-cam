@@ -4,13 +4,14 @@ import SwiftUI
 
 struct MenuContent: View {
     @ObservedObject var model: AppModel
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Text("Now: \(model.background.current.title)\(model.background.isOverridden ? " (override)" : "")")
 
-        Button("Preview…") { open("preview", title: "Preview") }
-        Button("Backgrounds…") { open("backgrounds", title: "Backgrounds") }
+        Button("Settings…") { model.showSettings() }
+            .keyboardShortcut(",")
+        Button("Preview…") { model.showPreview() }
+        Button("Backgrounds…") { model.showBackgrounds() }
 
         Menu("Override background") {
             Button("Use schedule") { model.background.override(nil) }
@@ -49,7 +50,7 @@ struct MenuContent: View {
                 }
             }
         }
-        Button("Clips…") { open("clips", title: "Clips") }
+        Button("Clips…") { model.showClips() }
         Toggle("Hold recent video for replay", isOn: $model.holdRecent)
         Toggle("Show replay indicator", isOn: $model.showReplayHUD)
 
@@ -87,24 +88,12 @@ struct MenuContent: View {
 
         Divider()
         Button("Setup…") { model.showSetup() }
-        Button("Diagnostics…") { open("diagnostics", title: "Diagnostics") }
+        Button("Diagnostics…") { model.showDiagnostics() }
         Button("Check for Updates…") { model.updater.checkForUpdates() }
             .disabled(!model.updater.isRunning)
         Toggle("Launch at login", isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
         Button("Quit Moobility Cam") { NSApplication.shared.terminate(nil) }
             .keyboardShortcut("q")
-    }
-
-    /// A menu bar app isn't activated by its menu, so bring the window forward explicitly.
-    private func open(_ id: String, title: String) {
-        openWindow(id: id)
-        DispatchQueue.main.async {
-            NSApp.activate(ignoringOtherApps: true)
-            for window in NSApp.windows where window.title == title {
-                window.makeKeyAndOrderFront(nil)
-                window.orderFrontRegardless()
-            }
-        }
     }
 
     private func overrideButton(_ candidate: Candidate) -> some View {
