@@ -35,6 +35,7 @@ struct DiagnosticsSnapshot: Sendable {
     private let log = Logger(subsystem: "com.mobilitylabs.MoobilityCam", category: "App")
     private let hotKey = HotKey()
     private let replayHUD = ReplayHUDController()
+    private let windows = WindowCoordinator()
 
     private(set) lazy var recording: RecordingController = RecordingController(
         clipStore: clipsController.store,
@@ -69,6 +70,12 @@ struct DiagnosticsSnapshot: Sendable {
         didSet {
             UserDefaults.standard.set(segmentationQuality.rawValue, forKey: "segmentationQuality")
             pipeline.setSegmentationQuality(segmentationQuality)
+        }
+    }
+    @Published var keepHeldObjects: Bool = UserDefaults.standard.object(forKey: "keepHeldObjects") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(keepHeldObjects, forKey: "keepHeldObjects")
+            pipeline.setKeepHeldObjects(keepHeldObjects)
         }
     }
     @Published var showReplayHUD: Bool = UserDefaults.standard.object(forKey: "showReplayHUD") as? Bool ?? true {
@@ -143,10 +150,14 @@ struct DiagnosticsSnapshot: Sendable {
     private var noticeTimer: Timer?
     private var bag: Set<AnyCancellable> = []
     private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var reopenObserver: NSObjectProtocol?
 
     deinit {
         if let activeObserver {
             NotificationCenter.default.removeObserver(activeObserver)
+        }
+        if let reopenObserver {
+            DistributedNotificationCenter.default().removeObserver(reopenObserver)
         }
     }
 
@@ -189,6 +200,11 @@ struct DiagnosticsSnapshot: Sendable {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshCameraAccess() }
         }
+        reopenObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Self.reopenNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleReopen() }
+        }
         cameraDenied = cameraAccess == .denied
         if SetupState(setupFacts).opensAtLaunch(finishedBefore: setupFinished) { showSetup() }
         // Outside Applications, nothing else starts: macOS refuses the extension from there,
@@ -210,6 +226,7 @@ struct DiagnosticsSnapshot: Sendable {
         pipeline.setMode(mode)
         pipeline.setMirror(mirrorCamera)
         pipeline.setSegmentationQuality(segmentationQuality)
+        pipeline.setKeepHeldObjects(keepHeldObjects)
 
         replayHUD.onGoLive = { [weak self] in self?.goLive() }
 
@@ -257,6 +274,10 @@ struct DiagnosticsSnapshot: Sendable {
         pipeline.setPreviewWanted(open, device: open ? currentSource() : nil)
     }
 
+    func resetRoomMemory() {
+        pipeline.resetRoomMemory()
+    }
+
     func diagnosticsSnapshot() -> DiagnosticsSnapshot {
         let extStatus: String = switch installer.status {
         case .unknown: "Unknown"
@@ -294,15 +315,15 @@ struct DiagnosticsSnapshot: Sendable {
         )
     }
 
-    // MARK: Setup
+    // MARK: Windows & Setup
 
+    static let reopenNotification = Notification.Name("com.mobilitylabs.MoobilityCam.reopen")
     private static let installedApp = URL(fileURLWithPath: "/Applications/MoobilityCam.app")
     private static let restartMessage = "Restart your Mac to finish updating the camera"
     private static let relaunchedForDeviceKey = "relaunchedForDevice"
     private static let hasSeenClientKey = "hasSeenClient"
     private static let setupFinishedKey = "setupFinished"
 
-    private var setupWindow: NSWindow?
     private var setupFinished: Bool {
         get { UserDefaults.standard.bool(forKey: Self.setupFinishedKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.setupFinishedKey) }
@@ -347,18 +368,54 @@ struct DiagnosticsSnapshot: Sendable {
         if SetupState(setupFacts).isComplete, !setupFinished { setupFinished = true }
     }
 
-    func showSetup() {
-        if setupWindow == nil {
-            let window = NSWindow(contentViewController: NSHostingController(rootView: SetupWindow(model: self)))
-            window.title = "Set up Moobility Cam"
-            window.styleMask = [.titled, .closable]
-            window.isReleasedWhenClosed = false
-            setupWindow = window
+    /// Opening Moobility Cam while already running opens Settings (or Setup if still outside Applications).
+    func handleReopen() {
+        if inApplications {
+            showSettings()
+        } else {
+            showSetup()
         }
-        NSApp.activate(ignoringOtherApps: true)
-        setupWindow?.center()
-        setupWindow?.makeKeyAndOrderFront(nil)
-        setupWindow?.orderFrontRegardless()
+    }
+
+    func showSettings() {
+        windows.show(.settings, title: "Moobility Cam Settings", size: NSSize(width: 540, height: 620),
+                     minSize: NSSize(width: 480, height: 500)) {
+            SettingsWindow(model: self, background: self.background)
+        }
+    }
+
+    func showPreview() {
+        windows.show(.preview, title: "Preview", size: NSSize(width: 760, height: 520),
+                     minSize: NSSize(width: 640, height: 420)) {
+            PreviewWindow(model: self)
+        }
+    }
+
+    func showBackgrounds() {
+        windows.show(.backgrounds, title: "Backgrounds", size: NSSize(width: 920, height: 680),
+                     minSize: NSSize(width: 720, height: 520)) {
+            BackgroundsWindow(background: self.background)
+        }
+    }
+
+    func showClips() {
+        windows.show(.clips, title: "Clips", size: NSSize(width: 720, height: 520),
+                     minSize: NSSize(width: 640, height: 380)) {
+            ClipsWindow(model: self)
+        }
+    }
+
+    func showDiagnostics() {
+        windows.show(.diagnostics, title: "Diagnostics", size: NSSize(width: 480, height: 440),
+                     minSize: NSSize(width: 440, height: 400)) {
+            DiagnosticsWindow(model: self)
+        }
+    }
+
+    func showSetup() {
+        windows.show(.setup, title: "Set up Moobility Cam", size: NSSize(width: 520, height: 360), resizable: false) {
+            SetupWindow(model: self)
+        }
     }
 
     func openSettings(_ link: String) {

@@ -32,23 +32,34 @@ struct PreviewWindow: View {
 
             Divider()
 
-            HStack(spacing: 14) {
-                Picker("Mode", selection: $model.mode) {
-                    ForEach(CameraMode.allCases, id: \.self) { mode in
-                        Text(mode.title).tag(mode)
+            VStack(spacing: 8) {
+                HStack(spacing: 14) {
+                    Picker("Mode", selection: $model.mode) {
+                        ForEach(CameraMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .frame(maxWidth: 250)
+
+                    Picker("Cutout", selection: $model.segmentationQuality) {
+                        ForEach(SegmentationQuality.allCases, id: \.self) { q in
+                            Text(q.title).tag(q)
+                        }
+                    }
+                    .frame(maxWidth: 230)
+
+                    Spacer()
+                }
+
+                HStack(spacing: 16) {
+                    Toggle("Mirror", isOn: $model.mirrorCamera)
+                    Toggle("Keep held objects", isOn: $model.keepHeldObjects)
+                    Spacer()
+                    if model.keepHeldObjects {
+                        Button("Re-learn empty room") { model.resetRoomMemory() }
+                            .controlSize(.small)
                     }
                 }
-                .frame(width: 230)
-
-                Picker("Cutout", selection: $model.segmentationQuality) {
-                    ForEach(SegmentationQuality.allCases, id: \.self) { q in
-                        Text(q.title).tag(q)
-                    }
-                }
-                .frame(width: 210)
-
-                Toggle("Mirror", isOn: $model.mirrorCamera)
-                Spacer()
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)

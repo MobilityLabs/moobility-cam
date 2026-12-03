@@ -234,15 +234,17 @@ final class ReplayEngine: @unchecked Sendable {
     // MARK: Playback
 
     /// Pauses encoding and drains it first, so nothing grows the store during replay. Replaces any current playback.
-    func startPlayback(_ footage: Footage, mode: CameraMode, mirror: Bool, quality: SegmentationQuality) {
+    func startPlayback(_ footage: Footage, mode: CameraMode, mirror: Bool, quality: SegmentationQuality, keepHeldObjects: Bool = true) {
         encoder?.drain()
         nextFrameBreaks = true
-        player = Player(footage: footage, mode: mode, mirror: mirror, quality: quality, compositor: compositor)
+        player = Player(footage: footage, mode: mode, mirror: mirror, quality: quality,
+                        keepHeldObjects: keepHeldObjects, compositor: compositor)
         if player == nil { onPlaybackFailed?() }
     }
 
-    func updatePlaybackSettings(mirror: Bool, quality: SegmentationQuality) {
+    func updatePlaybackSettings(mirror: Bool, quality: SegmentationQuality, keepHeldObjects: Bool = true) {
         player?.mirror = mirror
+        player?.keepHeldObjects = keepHeldObjects
         player?.setQuality(quality)
     }
 
@@ -272,6 +274,7 @@ private final class Player {
     private var clock = ReplayClock()
     private var decoder: FrameDecoder
     var mirror: Bool
+    var keepHeldObjects: Bool
 
     private let request: VNGeneratePersonSegmentationRequest = {
         let r = VNGeneratePersonSegmentationRequest()
@@ -280,18 +283,21 @@ private final class Player {
         return r
     }()
     private var handler = VNSequenceRequestHandler()
+    private let maskStabilizer = MaskStabilizer()
 
     private var camera: CIImage?
     private var mask: CIImage?
     private var awaitingKeyframe = false
     private var decodedThisPass = false
 
-    init?(footage: ReplayEngine.Footage, mode: CameraMode, mirror: Bool, quality: SegmentationQuality, compositor: Compositor) {
+    init?(footage: ReplayEngine.Footage, mode: CameraMode, mirror: Bool, quality: SegmentationQuality,
+          keepHeldObjects: Bool, compositor: Compositor) {
         guard let first = footage.first, let format = CMSampleBufferGetFormatDescription(first.payload),
               let decoder = try? FrameDecoder(format: format) else { return nil }
         self.footage = footage
         self.mode = mode
         self.mirror = mirror
+        self.keepHeldObjects = keepHeldObjects
         self.compositor = compositor
         self.decoder = decoder
         self.request.qualityLevel = quality.vnQualityLevel
@@ -313,13 +319,18 @@ private final class Player {
         }
         if step.crossedSeam {
             handler = VNSequenceRequestHandler()  // temporal state must not carry across a cut
+            maskStabilizer.reset()
             awaitingKeyframe = false
         }
 
         if let range = step.decode, let pixels = decode(range) {
             decodedThisPass = true
-            camera = CIImage(cvPixelBuffer: pixels)
-            if mode != .plainCamera { segment(pixels) }
+            let rawCamera = CIImage(cvPixelBuffer: pixels)
+            let aspectCam = Compositor.aspectFill(rawCamera, to: Compositor.outputSize)
+            camera = aspectCam
+            if mode != .plainCamera {
+                segment(pixels, cameraExtent: rawCamera.extent, aspectFilledCamera: aspectCam)
+            }
         }
 
         guard let camera else { return (compositor.backgroundFrame(), step.crossedSeam) }  // never raw before a mask
@@ -362,10 +373,18 @@ private final class Player {
         return result
     }
 
-    private func segment(_ pixels: CVPixelBuffer) {
+    private func segment(_ pixels: CVPixelBuffer, cameraExtent: CGRect, aspectFilledCamera: CIImage) {
         do {
             try handler.perform([request], on: pixels)
-            if let m = request.results?.first?.pixelBuffer { mask = CIImage(cvPixelBuffer: m) }
+            if let m = request.results?.first?.pixelBuffer {
+                mask = maskStabilizer.stabilize(
+                    rawMask: CIImage(cvPixelBuffer: m),
+                    cameraExtent: cameraExtent,
+                    aspectFilledCamera: aspectFilledCamera,
+                    context: compositor.context,
+                    keepHeldObjects: keepHeldObjects
+                )
+            }
         } catch {
             // Keeps the last mask; with none yet, the compositor sends the background alone.
         }
